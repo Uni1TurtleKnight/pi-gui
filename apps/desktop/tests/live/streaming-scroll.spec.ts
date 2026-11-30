@@ -86,7 +86,7 @@ test("real stream stays pinned, then a wheel unsticks without snap-back", async 
     await window.waitForTimeout(900);
     const afterAway = await getTimelineScrollMetrics(window);
     expect(Math.abs(afterAway.scrollTop - awayTop)).toBeLessThanOrEqual(48);
-    await expect(window.getByTestId("timeline-jump")).toHaveCount(1);
+    await expect(window.getByTestId("timeline-scroll-to-bottom")).toHaveCount(1);
 
     await expect(assistant.last()).toContainText("SCROLL_DONE", { timeout: 120_000 });
   } finally {

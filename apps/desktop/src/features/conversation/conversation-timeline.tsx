@@ -24,7 +24,7 @@ import { TimelineItem } from "./timeline-item";
 import { sameRowContent, type TimelineRow } from "./timeline-layout";
 import type { OpenTurnChange } from "./turn-changes-card";
 import type { WorkspaceFileLine } from "./workspace-file-line";
-import { SparkIcon } from "../../ui/icons";
+import { ArrowDownIcon, SparkIcon } from "../../ui/icons";
 
 interface ThreadSearchModel {
   readonly isOpen: boolean;
@@ -197,17 +197,20 @@ export function ConversationTimeline({
                 ))}
               </div>
             )}
-            {!transcriptFailed && viewport.showJumpToLatest ? (
-              <button
-                className="timeline-jump"
-                data-testid="timeline-jump"
-                type="button"
-                onClick={viewport.jumpToLatest}
-              >
-                New activity below
-              </button>
-            ) : null}
           </div>
+          {/* Outside the scroll pane so showing it never changes the scroll extent. */}
+          {!transcriptFailed && viewport.showScrollToBottom ? (
+            <button
+              aria-label="回到底部"
+              className="timeline-scroll-bottom"
+              data-testid="timeline-scroll-to-bottom"
+              title="回到底部"
+              type="button"
+              onClick={viewport.scrollToBottom}
+            >
+              <ArrowDownIcon />
+            </button>
+          ) : null}
         </div>
         {annotationSelection.layer}
       </div>

@@ -37,6 +37,8 @@ interface Options {
  * the transcript: a press and release that straddle a move never reach the row.
  */
 const MAX_SYNC_LAYOUT_PASSES = 8;
+// Small trackpad drifts off the bottom should not flash the button.
+const SCROLL_TO_BOTTOM_THRESHOLD = 160;
 
 function markLayout(pane: HTMLDivElement | null, layout: "settling" | "settled"): void {
   if (pane && pane.dataset.layout !== layout) pane.dataset.layout = layout;
@@ -66,15 +68,13 @@ export function useTimelineViewport({
     frame: 0,
     syncPasses: 0,
     userIntent: 0,
-    activityMarker: "",
-    newActivity: false,
     expectedScrollTop: null as number | null,
     pendingNavigation: true,
   });
   const [, setVersion] = useState(0);
   const [pane, setPane] = useState<HTMLDivElement | null>(null);
   const [searchMode, setSearchMode] = useState(false);
-  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const destination = (state: ScrollState): TimelinePosition =>
     state.kind === "restoring" ? state.destination : state;
 
@@ -96,8 +96,6 @@ export function useTimelineViewport({
       generation: previous.generation + 1,
       frame: 0,
       userIntent: 0,
-      activityMarker: "",
-      newActivity: false,
       expectedScrollTop: null,
       pendingNavigation: true,
     };
@@ -122,6 +120,15 @@ export function useTimelineViewport({
     },
     [paneRef],
   );
+  // Visible whenever the reader has left the bottom, not only when new content arrives.
+  const updateScrollToBottom = useCallback(() => {
+    const pane = paneRef.current;
+    const current = model.current;
+    const distance = pane ? pane.scrollHeight - pane.scrollTop - pane.clientHeight : 0;
+    setShowScrollToBottom(
+      destination(current.state).kind !== "following" && distance > SCROLL_TO_BOTTOM_THRESHOLD,
+    );
+  }, [paneRef]);
   const savePosition = useCallback(() => {
     const current = model.current;
     if (current.key) saved.current.set(current.key, destination(current.state));
@@ -284,15 +291,7 @@ export function useTimelineViewport({
     }
     markLayout(pane, measured && !current.frame ? "settled" : "settling");
     if (current.key) saved.current.set(current.key, destination(current.state));
-    // The Working line is always last while a run goes; new activity is the content above it.
-    const contentCount = rows.at(-1)?.kind === "working" ? rows.length - 1 : rows.length;
-    const last = rows[contentCount - 1];
-    const marker = `${contentCount}:${last?.id ?? ""}:${last?.kind === "message" ? last.text.length : last?.kind === "tool" ? last.status : ""}`;
-    if (destination(current.state).kind === "following") current.newActivity = false;
-    else if (current.activityMarker && marker !== current.activityMarker)
-      current.newActivity = true;
-    current.activityMarker = marker;
-    setShowJumpToLatest(current.newActivity);
+    updateScrollToBottom();
   }, [
     active,
     transcriptReady,
@@ -304,6 +303,7 @@ export function useTimelineViewport({
     target,
     placements,
     schedule,
+    updateScrollToBottom,
   ]);
 
   useLayoutEffect(() => {
@@ -383,6 +383,8 @@ export function useTimelineViewport({
     window.addEventListener("pointercancel", release);
     window.addEventListener("blur", release);
     pane.addEventListener("scroll", read, { passive: true });
+    // Registered after read so it sees the intent read just derived.
+    pane.addEventListener("scroll", updateScrollToBottom, { passive: true });
     pane.addEventListener("wheel", wheel, { passive: true });
     pane.addEventListener("pointerdown", pointer);
     pane.addEventListener("keydown", key);
@@ -391,6 +393,7 @@ export function useTimelineViewport({
       window.removeEventListener("pointercancel", release);
       window.removeEventListener("blur", release);
       pane.removeEventListener("scroll", read);
+      pane.removeEventListener("scroll", updateScrollToBottom);
       pane.removeEventListener("wheel", wheel);
       pane.removeEventListener("pointerdown", pointer);
       pane.removeEventListener("keydown", key);
@@ -399,9 +402,9 @@ export function useTimelineViewport({
       if (current.frame) cancelAnimationFrame(current.frame);
       current.frame = 0;
     };
-  }, [pane, active, schedule, savePosition]);
+  }, [pane, active, schedule, savePosition, updateScrollToBottom]);
 
-  const jumpToLatest = useCallback(() => {
+  const scrollToBottom = useCallback(() => {
     model.current.state = { kind: "following" };
     model.current.pendingNavigation = true;
     model.current.userIntent = 0;
@@ -428,11 +431,11 @@ export function useTimelineViewport({
     totalHeight,
     visibleRows: placements,
     layoutGeneration: current.generation,
-    showJumpToLatest,
+    showScrollToBottom,
     attachPane,
     measureRow,
     savePosition,
-    jumpToLatest,
+    scrollToBottom,
     navigateToElement,
     setSearchMode,
   };

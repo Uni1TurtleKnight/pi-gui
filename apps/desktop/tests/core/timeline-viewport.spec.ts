@@ -52,12 +52,53 @@ test("long messages stay windowed and wheel scrolling preserves the visible row 
     ]);
     await expect.poll(capture).toEqual(before);
     expect(await p.locator("[data-message-id]").count()).toBeLessThan(20);
-    await expect(p.getByTestId("timeline-jump")).toBeVisible();
-    await p.getByTestId("timeline-jump").click();
+    await expect(p.getByTestId("timeline-scroll-to-bottom")).toBeVisible();
+    await p.getByTestId("timeline-scroll-to-bottom").click();
     await expect(p.getByTestId("transcript")).toContainText("without moving the reader");
     await expect
       .poll(async () => (await getTimelineScrollMetrics(p)).remainingFromBottom)
       .toBeLessThanOrEqual(2);
+  } finally {
+    await h.close();
+  }
+});
+
+test("scroll-to-bottom button shows whenever the reader leaves the bottom", async () => {
+  const h = await launchDesktop(await makeUserDataDir(), {
+    initialWorkspaces: [await makeWorkspace("viewport-scroll-bottom")],
+    testMode: "background",
+  });
+  try {
+    const p = await h.firstWindow();
+    const state = await p.evaluate(() => window.piApp!.getState());
+    await createSessionViaIpc(p, state.selectedWorkspaceId!, "Scroll to bottom");
+    await seedTranscriptMessages(h, p, {
+      count: 40,
+      textFactory: (i) => `Row ${i} ` + "Plain transcript prose. ".repeat(40),
+    });
+    await jumpTimelineToBottom(p);
+    await expect
+      .poll(async () => (await getTimelineScrollMetrics(p)).remainingFromBottom)
+      .toBeLessThanOrEqual(2);
+    const button = p.getByTestId("timeline-scroll-to-bottom");
+    await expect(button).toHaveCount(0);
+
+    // No new activity arrives: leaving the bottom alone must show the button.
+    await scrollTimelineAwayFromBottom(p, 900);
+    await expect(button).toBeVisible();
+    await button.click();
+    await expect
+      .poll(async () => (await getTimelineScrollMetrics(p)).remainingFromBottom)
+      .toBeLessThanOrEqual(2);
+    await expect(button).toHaveCount(0);
+
+    // Following resumes: new output keeps the reader pinned without the button.
+    await streamAssistantDeltas(h, p, ["AFTER_SCROLL_BOTTOM ", "still following"]);
+    await expect(p.getByTestId("transcript")).toContainText("still following");
+    await expect
+      .poll(async () => (await getTimelineScrollMetrics(p)).remainingFromBottom)
+      .toBeLessThanOrEqual(2);
+    await expect(button).toHaveCount(0);
   } finally {
     await h.close();
   }
@@ -215,7 +256,7 @@ test("a layout clamp after user intent expires does not resume following", async
     await expect
       .poll(async () => (await getTimelineScrollMetrics(p)).remainingFromBottom)
       .toBeGreaterThan(100);
-    await expect(p.getByTestId("timeline-jump")).toBeVisible();
+    await expect(p.getByTestId("timeline-scroll-to-bottom")).toBeVisible();
   } finally {
     await h.close();
   }

@@ -77,19 +77,44 @@
   padding: 8px 0 12px;
 }
 
-.timeline-jump {
-  position: sticky;
-  bottom: 12px;
-  margin: 18px auto 0;
-  display: block;
-  padding: 10px 14px;
-  border-radius: var(--radius-pill);
+.timeline-scroll-bottom {
+  position: absolute;
+  left: 50%;
+  bottom: 16px;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: 50%;
   border: 1px solid var(--line);
   background: var(--surface);
   box-shadow: var(--shadow-sm);
   color: var(--text-strong);
-  font-size: 13px;
-  font-weight: 600;
+  cursor: pointer;
+  transform: translateX(-50%);
+  animation: timeline-scroll-bottom-in var(--motion-fast) var(--ease-out) both;
+}
+
+.timeline-scroll-bottom:hover {
+  background: var(--surface-muted);
+}
+
+.timeline-scroll-bottom svg {
+  width: 16px;
+  height: 16px;
+}
+
+@keyframes timeline-scroll-bottom-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(-50%);
+  }
 }
 
 /* ---- Entrance / streaming motion --------------------------------------- */
@@ -919,6 +944,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .timeline:not(.timeline--virtualized) > *,
+  .timeline-scroll-bottom,
   .skeleton-line,
   .timeline-tool--running .timeline-tool__status-pip {
     animation: none;
@@ -939,6 +965,7 @@
 
 /* Search belongs above the viewport, not inside its scroll coordinates. */
 .timeline-column {
+  position: relative;
   display: flex;
   flex-direction: column;
   flex: 1 1 auto;

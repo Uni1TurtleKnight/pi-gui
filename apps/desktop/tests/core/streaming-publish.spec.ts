@@ -207,7 +207,7 @@ test("coalesces token publishes without losing stick-to-bottom or wheel unpin", 
         return Math.abs(metrics.scrollTop - awayScrollTop);
       })
       .toBeLessThanOrEqual(24);
-    await expect(window.getByTestId("timeline-jump")).toHaveCount(1);
+    await expect(window.getByTestId("timeline-scroll-to-bottom")).toHaveCount(1);
   } finally {
     await harness.close();
   }

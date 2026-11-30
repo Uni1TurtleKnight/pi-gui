@@ -353,7 +353,7 @@ test("keeps the latest assistant content visible when the composer grows at the 
     await expect
       .poll(async () => (await getTimelineScrollMetrics(window)).remainingFromBottom)
       .toBeLessThanOrEqual(32);
-    await expect(window.getByTestId("timeline-jump")).toHaveCount(0);
+    await expect(window.getByTestId("timeline-scroll-to-bottom")).toHaveCount(0);
   } finally {
     await harness.close();
   }
@@ -405,7 +405,7 @@ test("restores bottom pinning after leaving and returning to the thread surface"
     await expect
       .poll(async () => (await getTimelineScrollMetrics(window)).remainingFromBottom)
       .toBeLessThanOrEqual(16);
-    await expect(window.getByTestId("timeline-jump")).toHaveCount(0);
+    await expect(window.getByTestId("timeline-scroll-to-bottom")).toHaveCount(0);
   } finally {
     await harness.close();
   }
@@ -578,7 +578,7 @@ test("restores a thread's saved off-bottom scroll position after switching sessi
     await expect
       .poll(async () => (await getTimelineScrollMetrics(window)).remainingFromBottom)
       .toBeGreaterThan(300);
-    await expect(window.getByTestId("timeline-jump")).toHaveCount(0);
+    await expect(window.getByTestId("timeline-scroll-to-bottom")).toBeVisible();
 
     const restoredRemaining = (await getTimelineScrollMetrics(window)).remainingFromBottom;
     await window.getByTestId("timeline-pane").hover();
@@ -792,7 +792,7 @@ test("keeps the mid-thread viewport stable when the composer grows away from the
         return Math.abs(metrics.scrollTop - beforeScrollTop);
       })
       .toBeLessThanOrEqual(12);
-    await expect(window.getByTestId("timeline-jump")).toHaveCount(0);
+    await expect(window.getByTestId("timeline-scroll-to-bottom")).toBeVisible();
 
     const diffPanel = window.locator(".diff-panel");
     const beforeDiffSentinelY = (await sentinelRow.boundingBox())?.y ?? 0;
@@ -824,12 +824,12 @@ test("keeps the mid-thread viewport stable when the composer grows away from the
       }),
       contentType: "application/json",
     });
-    await expect(window.getByTestId("timeline-jump")).toHaveCount(0);
+    await expect(window.getByTestId("timeline-scroll-to-bottom")).toBeVisible();
     await expect
       .poll(async () => (await getTimelineScrollMetrics(window)).remainingFromBottom)
       .toBeGreaterThan(100);
     await streamAssistantDeltas(harness, window, ["WIDTH_REFLOW_NEW_ACTIVITY"]);
-    await expect(window.getByTestId("timeline-jump")).toBeVisible();
+    await expect(window.getByTestId("timeline-scroll-to-bottom")).toBeVisible();
     await expect
       .poll(() =>
         sentinelRow.evaluate(async (row, expectedY) => {
@@ -917,7 +917,7 @@ test("keeps transcript pinning semantics while assistant deltas stream into the 
         return Math.abs(metrics.scrollTop - beforeScrollTop);
       })
       .toBeLessThanOrEqual(12);
-    await expect(window.getByTestId("timeline-jump")).toHaveCount(1);
+    await expect(window.getByTestId("timeline-scroll-to-bottom")).toHaveCount(1);
   } finally {
     await harness.close();
   }

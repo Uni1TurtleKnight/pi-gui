@@ -158,6 +158,21 @@ export function CloseIcon() {
   );
 }
 
+export function ArrowDownIcon() {
+  return (
+    <Icon>
+      <path d="M10 4.8v10.4" stroke="currentColor" strokeLinecap="round" strokeWidth="1.8" />
+      <path
+        d="M5.8 11 10 15.2 14.2 11"
+        stroke="currentColor"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        strokeWidth="1.8"
+      />
+    </Icon>
+  );
+}
+
 export function ArrowUpIcon() {
   return (
     <Icon>
