@@ -1,0 +1,18 @@
+diff --git a/dist/utils/retry.js b/dist/utils/retry.js
+index 1ae291c296dc5d35a7b827e1098977e0d0db32cf..5c9b17575ad3f1dd0bd10f92f8e708626952a698 100644
+--- a/dist/utils/retry.js
++++ b/dist/utils/retry.js
+@@ -58,6 +58,13 @@ const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
+     "connection.?error",
+     "connection.?refused",
+     "connection.?lost",
++    // Claude Code CLI relays socket resets as "API Error: Connection dropped (ECONNRESET) ...";
++    // these are transient transport drops, same as "other side closed" (TurtlePi patch).
++    "connection.?dropped",
++    "ECONNRESET",
++    "ECONNABORTED",
++    "ETIMEDOUT",
++    "EPIPE",
+     "other side closed",
+     "fetch failed",
+     // node-fetch system errors, e.g. the Google ADC OAuth token refresh used by
