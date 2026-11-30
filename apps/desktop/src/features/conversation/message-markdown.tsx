@@ -1,13 +1,13 @@
 import { memo, useMemo } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
-import remarkGfm from "remark-gfm";
 import {
   remarkWorkspaceFileLines,
   workspaceFileLineFromAnchorProps,
   type WorkspaceFileLine,
 } from "./workspace-file-line";
+import { MARKDOWN_REMARK_PLUGINS } from "../../lib/markdown-plugins";
 
-const REMARK_PLUGINS = [remarkGfm];
+const REMARK_PLUGINS = MARKDOWN_REMARK_PLUGINS;
 
 function markdownComponents(
   onOpenWorkspaceFileLine?: (target: WorkspaceFileLine) => void,
@@ -75,7 +75,7 @@ export const MessageMarkdown = memo(function MessageMarkdown({
   const remarkPlugins = useMemo(
     () =>
       onOpenWorkspaceFileLine
-        ? [remarkGfm, remarkWorkspaceFileLines(workspacePath ?? null)]
+        ? [...MARKDOWN_REMARK_PLUGINS, remarkWorkspaceFileLines(workspacePath ?? null)]
         : REMARK_PLUGINS,
     [onOpenWorkspaceFileLine, workspacePath],
   );

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { WorkspaceRecord, WorktreeRecord } from "../../../contracts/desktop-state";
 import type { PiDesktopApi, WorkspaceFilePreview } from "../../../contracts/ipc";
 import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
+import { MARKDOWN_REMARK_PLUGINS } from "../../lib/markdown-plugins";
 import { CloseIcon, CopyIcon, WorktreeIcon } from "../../ui/icons";
 import { HighlightedLine } from "../../ui/highlighted-line";
 import { MAX_HIGHLIGHTED_LINES, extensionToLanguage } from "../../ui/syntax-highlight";
@@ -43,7 +43,7 @@ const FILE_MARKDOWN_COMPONENTS = {
   ),
 };
 
-const FILE_MARKDOWN_PLUGINS = [remarkGfm];
+const FILE_MARKDOWN_PLUGINS = MARKDOWN_REMARK_PLUGINS;
 
 export function FileEditorPane({
   api,
