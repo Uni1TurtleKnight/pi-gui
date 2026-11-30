@@ -195,19 +195,17 @@ export class PiSdkDriver implements SessionDriver {
     workspace: WorkspaceRef,
     options: GenerateThreadTitleOptions,
   ): Promise<string | null> {
+    const deps = {
+      agentDir: this.agentDir,
+      createModelRuntime: () => this.runtimeSupervisor.createWorkspaceModelRuntime(workspace),
+    };
     if (this.generateThreadTitleOverride) {
       return Promise.resolve(this.generateThreadTitleOverride(workspace, options)).then(
         (override) =>
-          override !== undefined
-            ? override
-            : generateThreadTitle(workspace, options, {
-                agentDir: this.agentDir,
-              }),
+          override !== undefined ? override : generateThreadTitle(workspace, options, deps),
       );
     }
-    return generateThreadTitle(workspace, options, {
-      agentDir: this.agentDir,
-    });
+    return generateThreadTitle(workspace, options, deps);
   }
 }
 

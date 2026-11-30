@@ -20,6 +20,7 @@ export interface GenerateThreadTitleOptions {
 
 interface ThreadTitleGeneratorDeps {
   readonly agentDir: string;
+  readonly createModelRuntime?: () => Promise<ModelRuntime>;
 }
 
 const MAX_THREAD_TITLE_LENGTH = 36;
@@ -47,12 +48,14 @@ export async function generateThreadTitle(
     retry: { enabled: false },
   });
   const resourceLoader = createThreadTitleResourceLoader();
-  const modelRuntime = await ModelRuntime.create({
-    authPath: join(deps.agentDir, "auth.json"),
-    modelsPath: join(deps.agentDir, "models.json"),
-    refreshOnCreate: false,
-  });
-  await modelRuntime.refresh({ allowNetwork: false });
+  // Reuse the workspace's extension-registered providers when available while keeping
+  // the title session itself free of extension hooks and tools.
+  const modelRuntime = deps.createModelRuntime
+    ? await deps.createModelRuntime()
+    : await createDefaultModelRuntime(deps.agentDir);
+  if (options.signal?.aborted) {
+    return null;
+  }
 
   const createOptions: CreateAgentSessionOptions = {
     cwd: workspace.path,
@@ -99,6 +102,17 @@ export async function generateThreadTitle(
     options.signal?.removeEventListener("abort", handleAbort);
     session.dispose();
   }
+}
+
+function createDefaultModelRuntime(agentDir: string): Promise<ModelRuntime> {
+  return ModelRuntime.create({
+    authPath: join(agentDir, "auth.json"),
+    modelsPath: join(agentDir, "models.json"),
+    refreshOnCreate: false,
+  }).then(async (runtime) => {
+    await runtime.refresh({ allowNetwork: false });
+    return runtime;
+  });
 }
 
 function createThreadTitleResourceLoader(): ResourceLoader {

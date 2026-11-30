@@ -148,6 +148,19 @@ export class RuntimeSupervisor implements RuntimeResourceDriver {
     return this.buildSnapshot(context);
   }
 
+  /**
+   * Build an isolated ModelRuntime for a workspace, including providers registered
+   * by its enabled extensions (e.g. CLI-backed providers like claude-cli / antigravity).
+   */
+  async createWorkspaceModelRuntime(workspace: WorkspaceRef): Promise<ModelRuntime> {
+    const context = await this.ensureContext(workspace);
+    const applied = await this.buildWorkspaceModelRuntime(
+      context.extensionProviders,
+      context.nativeProviders,
+    );
+    return applied.runtime;
+  }
+
   async refreshRuntime(workspace: WorkspaceRef): Promise<RuntimeSnapshot> {
     const context = await this.ensureContext(workspace);
     await context.settingsManager.reload();
