@@ -196,7 +196,8 @@
 }
 
 .open-in-editor__trigger {
-  width: 16px;
+  /* 1px 左边框 + 16px 图标，宽度不足时图标会右偏。 */
+  width: 17px;
   border-left: 1px solid var(--line);
   border-radius: 0 var(--radius-md) var(--radius-md) 0;
 }
