@@ -106,6 +106,43 @@ test("models registered by an extension appear in settings", async () => {
   }
 });
 
+test("model settings prefer the available Fast equivalent and keep unmatched models", async () => {
+  const userDataDir = await makeUserDataDir();
+  const agentDir = join(userDataDir, "agent");
+  await seedAgentDir(agentDir);
+  const provider = (ids: string[]) => ({
+    baseUrl: "http://127.0.0.1:9/v1",
+    api: "openai-completions",
+    apiKey: "test-key",
+    models: ids.map((id) => ({ id, name: id, reasoning: true })),
+  });
+  await writeFile(
+    join(agentDir, "models.json"),
+    JSON.stringify({
+      providers: {
+        antigravity: provider(["demo", "demo-high", "demo-legacy"]),
+        "antigravity-fast": provider(["demo"]),
+        "claude-cli": provider(["demo"]),
+        "claude-cli-fast": provider(["demo"]),
+      },
+    }),
+  );
+  const harness = await launchDesktop(userDataDir, {
+    agentDir,
+    initialWorkspaces: [await makeWorkspace("fast-model-settings")],
+    testMode: "background",
+  });
+  try {
+    const rows = await searchAllModels(await harness.firstWindow(), "demo");
+    await expect(rows.filter({ hasText: "antigravity-fast/demo" })).toHaveCount(1);
+    await expect(rows.filter({ hasText: "claude-cli-fast/demo" })).toHaveCount(1);
+    await expect(rows.filter({ hasText: "antigravity/demo-legacy" })).toHaveCount(1);
+    await expect(rows).toHaveCount(3);
+  } finally {
+    await harness.close();
+  }
+});
+
 test("project extension models stay scoped to the workspace that registers them", async () => {
   test.setTimeout(120_000);
 

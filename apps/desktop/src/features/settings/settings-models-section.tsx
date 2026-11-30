@@ -33,6 +33,22 @@ function modelPattern(model: RuntimeModelRecord): string {
   return `${model.providerId}/${model.modelId}`;
 }
 
+function settingsCatalog(models: readonly RuntimeModelRecord[]): RuntimeModelRecord[] {
+  const available = new Map(
+    models.filter((model) => model.available).map((m) => [modelPattern(m), m]),
+  );
+  return models.filter(({ providerId, modelId }) => {
+    if (providerId !== "antigravity" && providerId !== "claude-cli") return true;
+    const fast = `${providerId}-fast/`;
+    if (available.has(fast + modelId)) return false;
+    // The agy bridge also registers effort tiers as models; Fast uses a reasoning selector.
+    const baseId = modelId.replace(/-(low|medium|high|xhigh)$/, "");
+    return (
+      providerId !== "antigravity" || baseId === modelId || !available.get(fast + baseId)?.reasoning
+    );
+  });
+}
+
 /** Cursor's Models page: defaults on top, then one searchable list with a switch per model. */
 export function SettingsModelsSection({
   runtime,
@@ -46,22 +62,31 @@ export function SettingsModelsSection({
   const [showUnconnected, setShowUnconnected] = useState(false);
 
   const models = runtime?.models ?? [];
-  const availableModels = models.filter((model) => model.available);
-  const unconnectedModels = models.filter((model) => !model.available);
+  const catalog = settingsCatalog(models);
+  const availableModels = catalog.filter((model) => model.available);
+  const unconnectedModels = catalog.filter((model) => !model.available);
 
   // No saved patterns means pi enables every available model.
   const savedPatterns = runtime?.settings.enabledModelPatterns ?? [];
   const activePatterns =
-    savedPatterns.length === 0 ? availableModels.map(modelPattern) : savedPatterns;
+    savedPatterns.length === 0
+      ? models.filter((model) => model.available).map(modelPattern)
+      : savedPatterns;
   const enabledModels = availableModels.filter((model) => model.scope !== "off");
 
   const defaultProvider = runtime?.settings.defaultProvider;
   const defaultModelId = runtime?.settings.defaultModelId;
   const defaultValue =
     defaultProvider && defaultModelId ? `${defaultProvider}:${defaultModelId}` : undefined;
-  const defaultIsEnabled = enabledModels.some(
-    (model) => model.providerId === defaultProvider && model.modelId === defaultModelId,
+  // Keep a saved legacy default selectable without offering other duplicate defaults.
+  const savedDefault = models.find(
+    (m) => m.providerId === defaultProvider && m.modelId === defaultModelId,
   );
+  const defaultIsEnabled = !!savedDefault?.available && savedDefault.scope !== "off";
+  const defaultOptions =
+    defaultIsEnabled && !enabledModels.includes(savedDefault)
+      ? [savedDefault, ...enabledModels]
+      : enabledModels;
 
   const searching = query.trim().length > 0;
   const visibleAvailable = filterModels(availableModels, query);
@@ -80,7 +105,7 @@ export function SettingsModelsSection({
         <SettingsRow title={t("ui.defaultModel")} description={t("ui.usedForNewThreads")}>
           <SettingsSelect
             label={t("ui.defaultModel")}
-            options={enabledModels.map((model) => ({
+            options={defaultOptions.map((model) => ({
               value: `${model.providerId}:${model.modelId}`,
               label: `${model.providerName} · ${model.label}`,
             }))}
