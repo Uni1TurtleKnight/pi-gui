@@ -148,6 +148,10 @@ export interface OrchestrationOwner {
     threadIds: readonly string[],
   ): Promise<AgentToolResult<ArchiveChildThreadsToolDetails>>;
   reconcileDueSupervisionLoops(): { readonly changed: boolean };
+  notifyParentsOfFinishedChildren(
+    previous: readonly OrchestrationChildThread[],
+    next: readonly OrchestrationChildThread[],
+  ): void;
   cancelChildRunsForParent(parentRef: SessionRef): Promise<void>;
   sendChildThreadFollowUp(input: SendChildThreadFollowUpInput): Promise<DesktopAppState>;
   setChildSupervisionLoopGate(input: SetChildSupervisionLoopInput): Promise<DesktopAppState>;
@@ -187,6 +191,8 @@ export function createOrchestrationOwner(store: OrchestrationOwnerHost): Orchest
     archiveChildThreadsToolResult: (parentRef, threadIds) =>
       archiveChildThreadsToolResult(store, parentRef, threadIds),
     reconcileDueSupervisionLoops: () => reconcileDueSupervisionLoops(store),
+    notifyParentsOfFinishedChildren: (previous, next) =>
+      notifyParentsOfFinishedChildren(store, previous, next),
     cancelChildRunsForParent: (parentRef) => cancelChildRunsForParent(store, parentRef),
     sendChildThreadFollowUp: (input) => sendChildThreadFollowUp(store, input),
     setChildSupervisionLoopGate: (input) => setChildSupervisionLoopGate(store, input),
@@ -1082,6 +1088,58 @@ export function nextSupervisionRunAt(
         : [],
     )
     .sort()[0];
+}
+
+/**
+ * A child's run never prompts its parent by itself, so a parent that ended its turn
+ * after spawning would wait forever. When a child first reaches the wake gate, send
+ * the parent a background follow-up: an idle parent resumes, a running one queues it.
+ */
+function notifyParentsOfFinishedChildren(
+  store: OrchestrationOwnerHost,
+  previous: readonly OrchestrationChildThread[],
+  next: readonly OrchestrationChildThread[],
+): void {
+  const previousById = new Map(previous.map((child) => [child.id, child] as const));
+  for (const child of next) {
+    const prior = previousById.get(child.id);
+    // Only a transition fires: children loaded from disk or already woken are skipped,
+    // so a restart or repeated projection never replays an old completion.
+    if (
+      !prior ||
+      prior.supervisionLoop?.gate === "wake" ||
+      child.supervisionLoop?.gate !== "wake" ||
+      !child.childSessionId
+    ) {
+      continue;
+    }
+    const outcome = store.lastRunOutcome(childSessionRef(child));
+    // A user-stopped child or a run cut off by quitting the app is not a result to act on.
+    if (child.status !== "failed" && outcome !== "completed" && outcome !== "failed") {
+      continue;
+    }
+    const parentRef = { workspaceId: child.parentWorkspaceId, sessionId: child.parentSessionId };
+    void store
+      .deliverBackgroundInstruction(parentRef, formatChildFinishedNotice(child, outcome), {
+        rollbackOnError: true,
+      })
+      .catch((error: unknown) => {
+        console.warn(
+          `[orchestration] failed to notify parent ${sessionKey(parentRef)} of child ${child.id}: ${errorMessage(error)}`,
+        );
+      });
+  }
+}
+
+function formatChildFinishedNotice(
+  child: OrchestrationChildThread,
+  outcome: SessionRunOutcome | undefined,
+): string {
+  const failed = child.status === "failed" || outcome === "failed";
+  return [
+    `[Child thread ${failed ? "failed" : "completed"}] "${child.title}" (${child.childSessionId})`,
+    `Read its result with read_thread("${child.childSessionId}"), then continue the task you delegated.`,
+  ].join("\n");
 }
 
 function childSessionRef(child: OrchestrationChildThread): SessionRef {

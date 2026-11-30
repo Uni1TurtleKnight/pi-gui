@@ -505,9 +505,7 @@ export class DesktopAppStore {
         await this.workspaceOwner.archiveIdleSession(ref, expect);
       },
       orchestrationChildren: () => this.state.orchestrationChildren,
-      replaceOrchestrationChildren: (children) => {
-        this.state = { ...this.state, ...this.orchestrationChildrenState([...children]) };
-      },
+      replaceOrchestrationChildren: (children) => this.setOrchestrationChildren(children),
       refreshState: (refreshOptions) => this.refreshState(refreshOptions),
       emit: () => this.emit(),
       withError: (error) => this.withError(error),
@@ -646,6 +644,13 @@ export class DesktopAppStore {
       orchestrationChildren: children,
       childThreadLinks: childThreadLinksOf(children, this.state.childThreadLinks),
     };
+  }
+
+  /** Every live child update goes through here so a child's first wake notifies its parent once. */
+  private setOrchestrationChildren(children: readonly OrchestrationChildThread[]): void {
+    const previous = this.state.orchestrationChildren;
+    this.state = { ...this.state, ...this.orchestrationChildrenState(children) };
+    this.orchestrationOwner.notifyParentsOfFinishedChildren(previous, children);
   }
 
   snapshot(): DesktopAppState {
@@ -2614,10 +2619,7 @@ export class DesktopAppStore {
         revision: this.state.revision + 1,
       };
       await this.orchestrationOwner.hydrateOrchestrationChildren();
-      this.state = {
-        ...this.state,
-        ...this.orchestrationChildrenState(this.orchestrationOwner.projectOrchestrationChildren()),
-      };
+      this.setOrchestrationChildren(this.orchestrationOwner.projectOrchestrationChildren());
       this.scheduleOrchestrationSupervision();
 
       if (options.markSelectedSessionViewed ?? true) {
@@ -3621,12 +3623,9 @@ export class DesktopAppStore {
     if (members.length === 0) {
       return;
     }
-    this.state = {
-      ...this.state,
-      ...this.orchestrationChildrenState(
-        this.orchestrationOwner.projectOrchestrationChildrenForSessions(members),
-      ),
-    };
+    this.setOrchestrationChildren(
+      this.orchestrationOwner.projectOrchestrationChildrenForSessions(members),
+    );
     this.scheduleOrchestrationSupervision();
   }
 
