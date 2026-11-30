@@ -7,6 +7,7 @@ import type {
   DisplayTimelineItem,
   TimelineActivity,
   TimelineToolCall,
+  TimelineToolGroup,
   TimelineSummary,
   TimelineTurnMarker,
   TimelineWorkingIndicator,
@@ -15,6 +16,7 @@ import type { ScheduledTaskOrigin } from "../../../contracts/scheduled-tasks";
 import { parseCrossProjectMessage } from "../../../contracts/thread-message";
 import { extensionToolRowLabel } from "../../../contracts/tool-labels";
 import { useExtensionToolLabel } from "../extensions/extension-tool-labels";
+import { useTranslation } from "../../i18n";
 import { useRunningLabel } from "./hooks/use-running-label";
 import {
   AnnotationMarkers,
@@ -45,6 +47,7 @@ export function TimelineItem({
   item,
   expandedToolCallIds,
   onToggleToolCall,
+  onToggleToolGroup,
   onViewFileInDiff,
   sourceMessageIndex,
   onForkFromMessage,
@@ -58,6 +61,7 @@ export function TimelineItem({
 }: {
   readonly item: DisplayTimelineItem;
   readonly expandedToolCallIds?: ReadonlySet<string>;
+  readonly onToggleToolGroup?: (id: string) => void;
   readonly onToggleToolCall?: (callId: string) => void;
   readonly onViewFileInDiff?: (path: string) => void;
   readonly sourceMessageIndex?: number;
@@ -92,6 +96,8 @@ export function TimelineItem({
       );
     case "activity":
       return <TimelineActivityItem item={item} />;
+    case "tool-group":
+      return <ToolGroupHeader item={item} onToggle={onToggleToolGroup} />;
     case "tool":
       return (
         <TimelineToolCallItem
@@ -110,6 +116,34 @@ export function TimelineItem({
     default:
       return unhandledTimelineItem(item);
   }
+}
+
+function ToolGroupHeader({
+  item,
+  onToggle,
+}: {
+  readonly item: TimelineToolGroup;
+  readonly onToggle?: (id: string) => void;
+}) {
+  const { t } = useTranslation();
+  const label = t("timeline.completedTools", { count: item.count, tools: item.breakdown });
+  return (
+    <button
+      className="timeline-tool__header"
+      type="button"
+      aria-expanded={item.expanded}
+      title={label}
+      onClick={() => onToggle?.(item.id)}
+    >
+      <span
+        className={`timeline-tool__chevron ${item.expanded ? "timeline-tool__chevron--expanded" : ""}`}
+        aria-hidden="true"
+      >
+        <ChevronRightIcon />
+      </span>
+      <span className="timeline-tool__label">{label}</span>
+    </button>
+  );
 }
 
 function unhandledTimelineItem(item: never): null {

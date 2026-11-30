@@ -30,6 +30,7 @@ export function estimateRowHeight(item: DisplayTimelineItem, width: number): num
       const bodyRows = item.card.rows.length + item.card.actions.length;
       return 50 + (bodyRows ? 12 + bodyRows * 34 : 0);
     }
+    case "tool-group":
     case "tool":
       return 52;
     case "summary":
@@ -62,6 +63,13 @@ export function sameRowContent(a: DisplayTimelineItem, b: DisplayTimelineItem): 
   switch (a.kind) {
     case "message":
       return b.kind === a.kind && a.text === b.text && a.attachments === b.attachments;
+    case "tool-group":
+      return (
+        b.kind === a.kind &&
+        a.count === b.count &&
+        a.breakdown === b.breakdown &&
+        a.expanded === b.expanded
+      );
     case "tool":
       return (
         b.kind === a.kind &&

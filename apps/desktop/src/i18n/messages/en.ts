@@ -7,6 +7,7 @@
 import type { PluralCategory, PluralVariantKey } from "../plural";
 
 export const en = {
+  "timeline.completedTools": "Completed {count} tool calls ({tools})",
   "models.enabledCount": "{enabled} of {total}",
   "models.count": "{count} models",
   "models.count_one": "{count} model",

@@ -89,5 +89,18 @@ export interface TimelineWorkingIndicator {
   readonly startedAt?: string;
 }
 
+/** A view-only header; expanded children remain ordinary virtualized tool rows. */
+export interface TimelineToolGroup {
+  readonly kind: "tool-group";
+  readonly id: string;
+  readonly count: number;
+  readonly breakdown: string;
+  readonly expanded: boolean;
+}
+
 export type DisplayTimelineItem =
-  TimelineTranscriptItem | TimelineTurnMarker | TimelineTurnChanges | TimelineWorkingIndicator;
+  | TimelineToolGroup
+  | TimelineTranscriptItem
+  | TimelineTurnMarker
+  | TimelineTurnChanges
+  | TimelineWorkingIndicator;

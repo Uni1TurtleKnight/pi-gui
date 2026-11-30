@@ -21,6 +21,8 @@ import {
   type TimelineRow,
 } from "../timeline-layout";
 
+import { groupCompletedTools } from "../tool-call-groups";
+
 type ScrollState =
   TimelinePosition | { readonly kind: "restoring"; readonly destination: TimelinePosition };
 interface Options {
@@ -49,7 +51,7 @@ export function useTimelineViewport({
   sessionKey,
   active,
   transcriptReady,
-  rows,
+  rows: displayItems,
   paneRef,
 }: Options) {
   const saved = useRef(new Map<string, TimelinePosition>());
@@ -74,6 +76,31 @@ export function useTimelineViewport({
   const [, setVersion] = useState(0);
   const [pane, setPane] = useState<HTMLDivElement | null>(null);
   const [searchMode, setSearchMode] = useState(false);
+  const [expandedGroups, setExpandedGroups] = useState(() => ({
+    sessionKey,
+    ids: new Set<string>(),
+  }));
+  const toggleToolGroup = useCallback(
+    (id: string) => {
+      setExpandedGroups((current) => {
+        const ids = new Set(current.sessionKey === sessionKey ? current.ids : []);
+        if (!ids.delete(id)) ids.add(id);
+        return { sessionKey, ids };
+      });
+    },
+    [sessionKey],
+  );
+  // Find searches the DOM. Show the original rows while searching, without changing disclosure state.
+  const rows = useMemo(
+    () =>
+      searchMode
+        ? displayItems
+        : groupCompletedTools(
+            displayItems,
+            expandedGroups.sessionKey === sessionKey ? expandedGroups.ids : new Set(),
+          ),
+    [displayItems, expandedGroups, sessionKey, searchMode],
+  );
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const destination = (state: ScrollState): TimelinePosition =>
     state.kind === "restoring" ? state.destination : state;
@@ -438,6 +465,7 @@ export function useTimelineViewport({
     scrollToBottom,
     navigateToElement,
     setSearchMode,
+    toggleToolGroup,
   };
 }
 export type TimelineViewport = ReturnType<typeof useTimelineViewport>;

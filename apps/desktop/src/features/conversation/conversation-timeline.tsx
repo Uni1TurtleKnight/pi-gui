@@ -174,6 +174,7 @@ export function ConversationTimeline({
                     onHeightChange={viewport.measureRow}
                     generation={viewport.layoutGeneration}
                     expandedToolCallIds={expandedToolCallIds}
+                    onToggleToolGroup={viewport.toggleToolGroup}
                     onToggleToolCall={toggleToolCall}
                     onViewFileInDiff={onViewFileInDiff}
                     onOpenTurnChange={onOpenTurnChange}
@@ -288,6 +289,7 @@ interface MeasuredTimelineItemProps {
   readonly onHeightChange: (id: string, height: number, generation: number) => void;
   readonly generation: number;
   readonly expandedToolCallIds: ReadonlySet<string>;
+  readonly onToggleToolGroup: (id: string) => void;
   readonly onToggleToolCall: (callId: string) => void;
   readonly onViewFileInDiff?: (path: string) => void;
   readonly onOpenTurnChange?: OpenTurnChange;
@@ -310,6 +312,7 @@ function MeasuredTimelineItemBase({
   generation,
   expandedToolCallIds,
   onToggleToolCall,
+  onToggleToolGroup,
   onViewFileInDiff,
   onOpenTurnChange,
   sourceMessageIndex,
@@ -358,6 +361,7 @@ function MeasuredTimelineItemBase({
           item={item}
           expandedToolCallIds={expandedToolCallIds}
           onToggleToolCall={onToggleToolCall}
+          onToggleToolGroup={onToggleToolGroup}
           onViewFileInDiff={onViewFileInDiff}
           onOpenTurnChange={onOpenTurnChange}
           sourceMessageIndex={sourceMessageIndex}
@@ -426,7 +430,7 @@ function isSameDisplayItem(a: DisplayTimelineItem, b: DisplayTimelineItem): bool
     // A card's id is its checkpoint, and a captured turn's files never change.
     return true;
   }
-  if ((a.kind === "card" || a.kind === "custom") && a.kind === b.kind) {
+  if ((a.kind === "card" || a.kind === "custom" || a.kind === "tool-group") && a.kind === b.kind) {
     return sameRowContent(a, b);
   }
   return false;
@@ -448,6 +452,7 @@ function areMeasuredTimelineItemPropsEqual(
     prev.generation === next.generation &&
     prev.onHeightChange === next.onHeightChange &&
     prev.expandedToolCallIds === next.expandedToolCallIds &&
+    prev.onToggleToolGroup === next.onToggleToolGroup &&
     prev.onToggleToolCall === next.onToggleToolCall &&
     prev.onViewFileInDiff === next.onViewFileInDiff &&
     prev.onOpenTurnChange === next.onOpenTurnChange &&

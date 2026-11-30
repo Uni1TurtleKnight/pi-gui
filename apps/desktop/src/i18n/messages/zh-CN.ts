@@ -6,6 +6,7 @@ import type { Messages } from "./en";
  * `pnpm i18n:check zh-CN` lists what is still untranslated.
  */
 export const zhCN: Partial<Messages> = {
+  "timeline.completedTools": "已完成 {count} 次工具调用（{tools}）",
   "models.enabledCount": "{enabled} / {total}",
   "models.count": "{count} 个模型",
   "providers.manageKey": "管理 API 密钥",
