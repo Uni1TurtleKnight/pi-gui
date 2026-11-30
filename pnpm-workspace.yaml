@@ -16,5 +16,9 @@ onlyBuiltDependencies:
 # Also repair NSIS per-user path handling (upstream issue #7921 System.dll crash).
 # 26.16.1 regresses hoisted runtime dependency packaging; keep 26.8.1 until
 # a newer release passes packaged-runtime-deps and the packaged Electron smoke.
+# pi-ai only retries errors whose text matches its allowlist; Claude Code CLI reports
+# socket resets as "Connection dropped (ECONNRESET)", which it misses, so long runs
+# stop instead of auto-retrying. Re-check this patch whenever pi-ai is upgraded.
 patchedDependencies:
   app-builder-lib@26.8.1: patches/app-builder-lib@26.8.1.patch
+  '@earendil-works/pi-ai@1.4.0': patches/@earendil-works__pi-ai@1.4.0.patch
