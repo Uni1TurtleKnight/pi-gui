@@ -871,6 +871,39 @@
   border: 1px solid var(--code-border);
 }
 
+.message__code-block {
+  position: relative;
+  min-width: 0;
+}
+
+/* 按钮压在代码右上角，留出右侧内边距避免首行文字被遮住。 */
+.message__code-block > pre {
+  padding-right: 40px;
+}
+
+.message__code-copy {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 26px;
+  height: 26px;
+  color: var(--muted-soft);
+  background: var(--code-block-bg);
+  opacity: 0;
+  transition: opacity 120ms ease;
+  user-select: none;
+}
+
+.message__code-block:hover .message__code-copy,
+.message__code-copy:focus-visible,
+.message__code-copy[aria-label="Copied"] {
+  opacity: 1;
+}
+
+.message__code-copy:hover {
+  color: var(--ink-strong);
+}
+
 .message__content pre code {
   color: inherit;
   display: block;

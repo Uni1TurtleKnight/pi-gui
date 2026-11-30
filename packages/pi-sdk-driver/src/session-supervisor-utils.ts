@@ -1,5 +1,6 @@
 import { basename } from "node:path";
 import {
+  parseSkillBlock,
   sessionEntryToContextMessages,
   type CustomEntry,
   type SessionEntry,
@@ -739,22 +740,41 @@ export function messageText(message: Record<string, unknown>): string {
 
   const { content } = message;
   if (typeof content === "string") {
-    return stripSerializedFileAttachments(content, message.role).text.trim();
+    return collapseSkillBlock(
+      stripSerializedFileAttachments(content, message.role).text.trim(),
+      message.role,
+    );
   }
 
   if (Array.isArray(content)) {
-    return content
-      .map((part) =>
-        isRecord(part) && part.type === "text" && typeof part.text === "string"
-          ? stripSerializedFileAttachments(part.text, message.role).text
-          : "",
-      )
-      .filter((text) => text.length > 0)
-      .join("\n\n")
-      .trim();
+    return collapseSkillBlock(
+      content
+        .map((part) =>
+          isRecord(part) && part.type === "text" && typeof part.text === "string"
+            ? stripSerializedFileAttachments(part.text, message.role).text
+            : "",
+        )
+        .filter((text) => text.length > 0)
+        .join("\n\n")
+        .trim(),
+      message.role,
+    );
   }
 
   return "";
+}
+
+// pi 会把 `/skill:name args` 展开成 <skill> 块加整份 SKILL.md 再落盘；
+// 从会话重建时间线时还原成用户实际输入，和发送当下的显示保持一致，也让排队消息能按原文匹配。
+function collapseSkillBlock(text: string, role: unknown): string {
+  if (role !== "user") {
+    return text;
+  }
+  const skill = parseSkillBlock(text);
+  if (!skill) {
+    return text;
+  }
+  return skill.userMessage ? `/skill:${skill.name} ${skill.userMessage}` : `/skill:${skill.name}`;
 }
 
 function messageAttachments(message: Record<string, unknown>) {

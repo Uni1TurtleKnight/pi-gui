@@ -46,6 +46,24 @@ await test("messageText preserves Markdown newlines in array-shaped assistant co
   assert.equal(messageText(message), markdownReport);
 });
 
+await test("messageText collapses expanded skill blocks in user messages back to the slash command", () => {
+  const skillBlock = [
+    '<skill name="merge-to-shared-branch" location="/skills/merge/SKILL.md">',
+    "References are relative to /skills/merge.",
+    "",
+    "# 合并到共享分支",
+    "</skill>",
+  ].join("\n");
+
+  assert.equal(messageText({ role: "user", content: skillBlock }), "/skill:merge-to-shared-branch");
+  assert.equal(
+    messageText({ role: "user", content: [{ type: "text", text: `${skillBlock}\n\n合到 test` }] }),
+    "/skill:merge-to-shared-branch 合到 test",
+  );
+  // 只有用户消息会被 pi 展开；助手原样输出 <skill> 文本时不能被改写。
+  assert.equal(messageText({ role: "assistant", content: skillBlock }), skillBlock);
+});
+
 await test("only a requested SDK abort is cancellation; actual provider errors remain failures", () => {
   const aborted = [
     { role: "assistant", stopReason: "aborted", errorMessage: "Request was aborted" },

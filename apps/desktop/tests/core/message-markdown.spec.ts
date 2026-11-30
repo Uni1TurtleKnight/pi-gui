@@ -194,3 +194,67 @@ test("keeps compact GFM tables content-sized and scrolls wide tables locally", a
     await secondRun.close();
   }
 });
+
+test("restored transcripts collapse skill blocks and code blocks copy their text", async () => {
+  test.setTimeout(60_000);
+  const userDataDir = await makeUserDataDir();
+  const workspacePath = await makeWorkspace("message-markdown-skill-copy-workspace");
+  const firstRun = await launchDesktop(userDataDir, {
+    initialWorkspaces: [workspacePath],
+    testMode: "background",
+  });
+
+  let workspaceId = "";
+  let sessionId = "";
+  try {
+    const window = await firstRun.firstWindow();
+    await waitForWorkspaceByPath(window, workspacePath);
+    await createNamedThread(window, "Skill and copy proof thread");
+    const state = await getDesktopState(window);
+    workspaceId = state.selectedWorkspaceId;
+    sessionId = state.selectedSessionId;
+  } finally {
+    await firstRun.close();
+  }
+
+  // pi persists `/skill:name args` already expanded; restoring the session must not show the SKILL.md body.
+  const expandedSkillPrompt = [
+    '<skill name="merge-to-shared-branch" location="/skills/merge/SKILL.md">',
+    "References are relative to /skills/merge.",
+    "",
+    "# SKILL_BODY_SHOULD_STAY_HIDDEN",
+    "</skill>",
+    "",
+    "merge into test",
+  ].join("\n");
+  const sessionFilePath = await sessionFilePathFromCatalog(userDataDir, { workspaceId, sessionId });
+  await appendMessagesToSessionFile(sessionFilePath, [
+    { role: "user", text: expandedSkillPrompt },
+    { role: "assistant", text: ["Run this:", "", "```bash", "echo copied-code", "```"].join("\n") },
+  ]);
+
+  const secondRun = await launchDesktop(userDataDir, { testMode: "background" });
+  try {
+    const window = await secondRun.firstWindow();
+    await waitForWorkspaceByPath(window, workspacePath);
+
+    const userRow = window.locator(".timeline-item--user", { hasText: "/skill:" });
+    await expect(userRow).toContainText("/skill:merge-to-shared-branch merge into test");
+    await expect(window.getByTestId("transcript")).not.toContainText(
+      "SKILL_BODY_SHOULD_STAY_HIDDEN",
+    );
+
+    const codeBlock = window.locator(".timeline-item--assistant .message__code-block");
+    await codeBlock.hover();
+    const copyButton = codeBlock.getByTestId("code-block-copy");
+    await expect(copyButton).toBeVisible();
+    await secondRun.electronApp.evaluate(({ clipboard }) => clipboard.writeText(""));
+    await copyButton.click();
+    await expect(copyButton).toHaveAttribute("aria-label", "Copied");
+    await expect
+      .poll(() => secondRun.electronApp.evaluate(({ clipboard }) => clipboard.readText()))
+      .toBe("echo copied-code");
+  } finally {
+    await secondRun.close();
+  }
+});
