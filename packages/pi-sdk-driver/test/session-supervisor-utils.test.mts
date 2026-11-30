@@ -165,6 +165,41 @@ await test("transcriptFromMessages shows displayed custom messages the way termi
   ]);
 });
 
+await test("transcriptFromMessages gives repeated tool call ids unique row ids", () => {
+  // A provider counter that restarts with the process reuses ids in one session file.
+  const call = (input: string) => ({
+    role: "assistant",
+    content: [{ type: "toolCall", id: "wrap-1", name: "read", arguments: { path: input } }],
+  });
+  const result = (text: string) => ({
+    role: "toolResult",
+    toolCallId: "wrap-1",
+    toolName: "read",
+    content: [{ type: "text", text }],
+  });
+  const transcript = transcriptFromMessages([
+    call("a.ts"),
+    result("first"),
+    call("b.ts"),
+    result("second"),
+  ]).filter((item) => item.kind === "tool");
+
+  assert.deepEqual(
+    transcript.map((item) => [item.id, item.kind === "tool" ? item.callId : undefined]),
+    [
+      ["wrap-1", "wrap-1"],
+      ["wrap-1#2", "wrap-1"],
+    ],
+  );
+  assert.deepEqual(
+    transcript.map((item) => (item.kind === "tool" ? item.output : undefined)),
+    [
+      { content: [{ type: "text", text: "first" }] },
+      { content: [{ type: "text", text: "second" }] },
+    ],
+  );
+});
+
 await test("lastRunOutcome reports how the newest assistant reply ended", () => {
   const reply = (stopReason: string) => [
     { role: "user", content: "go" },

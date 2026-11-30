@@ -67,6 +67,8 @@ export function timelineFromDriverTranscript(
           ...(item.output !== undefined ? { output: item.output } : {}),
         },
       ),
+      // The driver already made row ids unique when a call id repeats; keep that id.
+      id: item.id,
       createdAt: item.createdAt,
     };
   });
@@ -395,9 +397,22 @@ function upsertToolRow(
   input?: unknown,
   output?: unknown,
 ) {
-  const index = transcript.findIndex((item) => item.kind === "tool" && item.callId === callId);
+  // Providers may reuse a call id from an earlier turn (e.g. after a restart), so the
+  // newest row with this id is the live one. A start for an id whose row already
+  // finished is a new call and gets its own row.
+  let index = transcript.length - 1;
+  while (index >= 0) {
+    const item = transcript[index];
+    if (item?.kind === "tool" && item.callId === callId) break;
+    index -= 1;
+  }
+  if (index >= 0 && toolName !== undefined) {
+    const found = transcript[index];
+    if (found?.kind === "tool" && found.status !== "running") index = -1;
+  }
   const existing = index >= 0 ? transcript[index] : undefined;
   const existingTool = existing?.kind === "tool" ? existing : undefined;
+  const rowId = existing?.id ?? uniqueToolRowId(transcript, callId);
   const next = makeToolItem(
     callId,
     toolName ?? existingTool?.toolName ?? "tool",
@@ -414,12 +429,22 @@ function upsertToolRow(
   if (index >= 0) {
     transcript[index] = {
       ...next,
+      id: rowId,
       createdAt: existing?.createdAt ?? next.createdAt,
     };
     return;
   }
 
-  transcript.push(next);
+  transcript.push({ ...next, id: rowId });
+}
+
+/** Timeline rows are keyed by id; a repeated id makes rows share heights and flicker. */
+function uniqueToolRowId(transcript: readonly TranscriptMessage[], callId: string): string {
+  const taken = new Set(transcript.map((item) => item.id));
+  if (!taken.has(callId)) return callId;
+  let suffix = 2;
+  while (taken.has(`${callId}#${suffix}`)) suffix += 1;
+  return `${callId}#${suffix}`;
 }
 
 function clearRunState(key: string, sessionRef: SessionRef, state: TimelineRuntimeState): void {

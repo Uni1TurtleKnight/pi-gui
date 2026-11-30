@@ -673,10 +673,15 @@ function appendToolCalls(
     if (!isRecord(part) || part.type !== "toolCall" || typeof part.id !== "string") {
       continue;
     }
+    // Some providers reuse call ids across process restarts (e.g. a per-process
+    // counter), so the row id must stay unique even when the call id repeats.
+    const id = toolIndexByCallId.has(part.id)
+      ? uniqueToolRowId(part.id, (candidate) => transcript.some((item) => item.id === candidate))
+      : part.id;
     toolIndexByCallId.set(part.id, transcript.length);
     transcript.push({
       kind: "tool",
-      id: part.id,
+      id,
       callId: part.id,
       toolName: typeof part.name === "string" ? part.name : "tool",
       status: "error",
@@ -720,7 +725,7 @@ function applyToolResult(
 
   transcript.push({
     kind: "tool",
-    id: callId,
+    id: uniqueToolRowId(callId, (candidate) => transcript.some((item) => item.id === candidate)),
     callId,
     toolName: typeof message.toolName === "string" ? message.toolName : "tool",
     status,
@@ -731,6 +736,22 @@ function applyToolResult(
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
+}
+
+/**
+ * Timeline rows are keyed by id (React keys, measured heights, scroll anchors).
+ * A repeated id makes rows overwrite each other's heights and the view flicker.
+ */
+function uniqueToolRowId(callId: string, taken: (id: string) => boolean): string {
+  if (!taken(callId)) {
+    return callId;
+  }
+  for (let suffix = 2; ; suffix += 1) {
+    const candidate = `${callId}#${suffix}`;
+    if (!taken(candidate)) {
+      return candidate;
+    }
+  }
 }
 
 export function messageText(message: Record<string, unknown>): string {
