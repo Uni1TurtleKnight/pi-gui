@@ -220,6 +220,8 @@
 .icon-button {
   width: 28px;
   height: 28px;
+  /* 清除浏览器默认的 1px 6px 内边距：否则 16px 图标放不进内容区，会被 grid 安全对齐挤向右侧。 */
+  padding: 0;
   border-radius: var(--radius-md);
   display: grid;
   place-items: center;
@@ -742,7 +744,8 @@
 
 .session-row__action-cluster {
   position: absolute;
-  right: 0;
+  /* 按钮左右内边距对称后整体右移，让图标仍贴齐原来的右边缘。 */
+  right: -6px;
   top: 50%;
   transform: translateY(-50%);
   z-index: 1;
@@ -813,7 +816,6 @@
   display: inline-flex;
   align-items: center;
   padding: 6px;
-  padding-right: 0;
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
