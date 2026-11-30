@@ -131,6 +131,8 @@ test("adds transcript selections to chat with comments and sends them before the
     await editor.getByRole("textbox").fill("Why not?");
     await editor.getByRole("textbox").press("Enter");
     await expect(editor).toHaveCount(0);
+    // Confirming the comment hands focus to the composer, ready for Enter to send.
+    await expect(page.locator(".composer__surface textarea")).toBeFocused();
     await expect(page.getByTestId("annotation-marker")).toHaveText("1");
     const chip = page.getByTestId("annotation-chip");
     await expect(chip).toContainText("1 annotation");
