@@ -207,7 +207,6 @@ export async function startThread(
         requestToken: pendingAutoTitle.requestToken,
         signal: autoTitleAbortController.signal,
         ...(initialModel ? { model: initialModel } : {}),
-        ...(initialThinkingLevel ? { thinkingLevel: initialThinkingLevel } : {}),
       }).catch((error: unknown) => {
         console.error("[app-store-worktree] generateAndApplyAutoTitle failed", error);
       });
