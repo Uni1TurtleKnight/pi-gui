@@ -171,6 +171,8 @@ export interface PiSdkDriverOptions {
     options?: PiCreateAgentSessionOptions,
   ) => Promise<AgentSessionRuntime>;
   readonly agentDir?: string;
+  /** Extra system prompt sections appended after any discovered APPEND_SYSTEM.md files. */
+  readonly appendSystemPrompt?: readonly string[];
   readonly builtinExtensions?: readonly BuiltinExtension[];
   /** Opens MCP sign-in pages; pi opens the platform browser when omitted. */
   readonly openUrl?: (url: string) => void;
@@ -330,6 +332,7 @@ export class SessionSupervisor {
     options?: PiCreateAgentSessionOptions,
   ) => Promise<AgentSessionRuntime>;
   private readonly agentDir: string | undefined;
+  private readonly appendSystemPrompt: readonly string[];
   private readonly builtinExtensions: readonly InlineExtension[];
   private readonly piAddons: readonly InlineExtension[];
   private readonly desktopExtensions: PiDesktopExtensionObserver | undefined;
@@ -365,6 +368,9 @@ export class SessionSupervisor {
     this.onTurnCaptureBoundary = options.onTurnCaptureBoundary;
     this.turnCaptureTimeoutMs = options.turnCaptureTimeoutMs;
     this.agentDir = options.agentDir;
+    this.appendSystemPrompt = (options.appendSystemPrompt ?? []).filter(
+      (entry) => entry.trim().length > 0,
+    );
   }
 
   /**
@@ -387,6 +393,11 @@ export class SessionSupervisor {
         ? { extensionFlagValues: new Map(Object.entries(extensionFlagValues)) }
         : {}),
       resourceLoaderOptions: {
+        ...(this.appendSystemPrompt.length > 0
+          ? {
+              appendSystemPromptOverride: (base: string[]) => [...base, ...this.appendSystemPrompt],
+            }
+          : {}),
         extensionFactories: [
           ...this.piAddons,
           ...this.builtinExtensions,

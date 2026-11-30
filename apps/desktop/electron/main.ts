@@ -58,6 +58,7 @@ import { checkForUpdate, initUpdateChecker, openReleasesPage } from "./platform/
 import { ThemeManager } from "./platform/theme-manager";
 import { EditorService } from "./platform/editors/editor-service";
 import { windowBackgroundFor } from "../contracts/theme";
+import { buildTurtlePiRuntimePrompt, DEFAULT_TURTLEPI_SOURCE_DIR } from "./turtlepi-runtime-prompt";
 import { TerminalService } from "./platform/terminal-service";
 import type { DesktopAppState, DesktopAppViewState } from "../contracts/desktop-state";
 import {
@@ -930,9 +931,11 @@ if (augmentedPath.changed && !(appTestMode && process.env.PI_APP_TEST_EXACT_PATH
   process.env.PATH = augmentedPath.path;
 }
 
-app.setName("pi");
+// Keep the personal TurtlePi profile and single-instance lock separate from stock pi-gui.
+app.setName("TurtlePi");
 
-const configuredUserDataDir = process.env.PI_APP_USER_DATA_DIR?.trim() || app.getPath("userData");
+const configuredUserDataDir =
+  process.env.PI_APP_USER_DATA_DIR?.trim() || path.join(app.getPath("appData"), "TurtlePi");
 app.setPath("userData", configuredUserDataDir);
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
@@ -1012,9 +1015,24 @@ app
     protocol.handle(DESKTOP_EXTENSION_SCHEME, (request) =>
       extensionViews.assetResponse(request.url),
     );
+    const turtlePiSourceDir =
+      process.env.TURTLEPI_SOURCE_DIR?.trim() ||
+      (isDev ? path.resolve(app.getAppPath(), "..", "..") : DEFAULT_TURTLEPI_SOURCE_DIR);
     const driverOptions: NonNullable<
       ConstructorParameters<typeof DesktopAppStore>[0]["driverOptions"]
     > = {
+      ...(!appTestMode
+        ? {
+            appendSystemPrompt: [
+              buildTurtlePiRuntimePrompt({
+                appName: app.getName(),
+                userDataDir: configuredUserDataDir,
+                sourceDir: turtlePiSourceDir,
+                isDev,
+              }),
+            ],
+          }
+        : {}),
       onTurnCaptureBoundary: (boundary, signal) => checkpoints.recordBoundary(boundary, signal),
       // The store bounds each capture from when it starts; this only stops a stuck boundary,
       // including one waiting behind another run's capture in the same checkout.

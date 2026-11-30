@@ -13,6 +13,7 @@
     "typecheck": "pnpm check:workspaces && pnpm build:shared && pnpm -r --if-present typecheck && pnpm typecheck:extension-examples",
     "package:win": "pnpm --filter @pi-gui/desktop run package:win",
     "package:win:dir": "pnpm --filter @pi-gui/desktop run package:win:dir",
+    "package:turtlepi": "pnpm --filter @pi-gui/desktop run package:turtlepi",
     "lint": "pnpm build:shared && eslint . --max-warnings 0",
     "test": "pnpm build:shared && pnpm -r --if-present test",
     "e2e": "pnpm --filter @pi-gui/desktop run test:e2e:core",
