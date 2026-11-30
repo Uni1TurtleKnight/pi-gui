@@ -35,7 +35,7 @@ import type { RefreshStateOptions } from "../application/refresh-state-options";
 import {
   archiveChildThreadsAction,
   createChildThreadAction,
-  createChildThreadPromptFromToolOutput,
+  createChildThreadRequestFromToolOutput,
   createChildThreadToolName,
   listThreadsAction,
   listThreadsRequestedFromToolOutput,
@@ -49,12 +49,18 @@ import {
 } from "./orchestration-runtime";
 import type {
   ArchiveChildThreadsToolDetails,
+  CreateChildThreadInput,
   CreateChildThreadToolDetails,
   ListThreadsToolDetails,
   OrchestrationThreadListEntry,
   ReadThreadToolDetails,
   SendMessageToThreadToolDetails,
 } from "./orchestration-runtime";
+import {
+  formatModelSelection,
+  resolveChildThreadModel,
+  type ResolvedChildThreadModel,
+} from "./child-roles";
 
 const CHILD_TITLE_LIMIT = 56;
 const MAX_CHILD_TRANSCRIPT_MESSAGES = 40;
@@ -160,7 +166,7 @@ export interface OrchestrationOwner {
   hasOrchestrationParentSession(sessionRef: SessionRef): boolean;
   createChildThreadToolResult(
     parentRef: SessionRef,
-    input: { readonly prompt: string; readonly toolCallId: string },
+    input: CreateChildThreadInput,
   ): Promise<AgentToolResult<CreateChildThreadToolDetails>>;
   listThreadsToolResult(
     parentRef: SessionRef,
@@ -210,11 +216,15 @@ interface SpawnChildThreadInput {
   readonly parentSessionId: string;
   readonly prompt: string;
   readonly sourceToolCallId?: string;
+  readonly role?: string;
+  readonly model?: string;
+  readonly thinking?: string;
 }
 
 interface CreatedChildThreadResult {
   readonly child: OrchestrationChildThread;
   readonly deliveryStatus: NonNullable<CreateChildThreadToolDetails["deliveryStatus"]>;
+  readonly modelChoice: ResolvedChildThreadModel;
 }
 
 async function createChildThreadRecord(
@@ -226,6 +236,8 @@ async function createChildThreadRecord(
   if (!prompt) {
     throw new Error("Child thread prompt cannot be empty.");
   }
+  // Resolve before creating anything so a bad role or model leaves no orphan thread.
+  const modelChoice = resolveChildThreadModel(input);
 
   const parent = store.sessionFromState({
     workspaceId: input.parentWorkspaceId,
@@ -255,6 +267,7 @@ async function createChildThreadRecord(
     return {
       child: existing,
       deliveryStatus: requireInitialPromptRun(store, childRef, prompt),
+      modelChoice,
     };
   }
 
@@ -265,6 +278,10 @@ async function createChildThreadRecord(
     const createOptions = await store.buildCreateSessionOptions(input.parentWorkspaceId);
     const session = await store.driver.createSession(workspace, {
       ...createOptions,
+      ...(modelChoice.initialModel ? { initialModel: modelChoice.initialModel } : {}),
+      ...(modelChoice.initialThinkingLevel
+        ? { initialThinkingLevel: modelChoice.initialThinkingLevel }
+        : {}),
       title: titleFromPrompt(prompt),
     });
     const childRef = session.ref;
@@ -340,6 +357,7 @@ async function createChildThreadRecord(
         store.orchestrationState().orchestrationChildren.find((entry) => entry.id === child.id) ??
         childWithEvidence,
       deliveryStatus,
+      modelChoice,
     };
   } finally {
     if (pendingKey) {
@@ -367,20 +385,23 @@ async function handleCreateChildThreadToolResult(
     return true;
   }
 
-  const prompt = createChildThreadPromptFromToolOutput(event.output);
-  if (!prompt) {
+  const request = createChildThreadRequestFromToolOutput(event.output);
+  if (!request) {
     return false;
   }
+  const { prompt } = request;
 
   let deliveryStatus: CreatedChildThreadResult["deliveryStatus"];
+  let modelChoice: ResolvedChildThreadModel;
   try {
     const result = await createChildThreadRecord(store, {
+      ...request,
       parentWorkspaceId: event.sessionRef.workspaceId,
       parentSessionId: event.sessionRef.sessionId,
-      prompt,
       sourceToolCallId: event.callId,
     });
     deliveryStatus = result.deliveryStatus;
+    modelChoice = result.modelChoice;
   } catch (error) {
     const message = errorMessage(error);
     await store.withError(error);
@@ -401,7 +422,7 @@ async function handleCreateChildThreadToolResult(
     return false;
   }
 
-  updateCreateChildThreadToolOutput(store, event, prompt, child, deliveryStatus);
+  updateCreateChildThreadToolOutput(store, event, prompt, child, deliveryStatus, modelChoice);
   return true;
 }
 
@@ -544,13 +565,16 @@ async function cancelChildRunsForParent(
 async function createChildThreadToolResult(
   store: OrchestrationOwnerHost,
   parentRef: SessionRef,
-  input: { readonly prompt: string; readonly toolCallId: string },
+  input: CreateChildThreadInput,
 ): Promise<AgentToolResult<CreateChildThreadToolDetails>> {
-  const { child, deliveryStatus } = await createChildThreadRecord(store, {
+  const { child, deliveryStatus, modelChoice } = await createChildThreadRecord(store, {
     parentWorkspaceId: parentRef.workspaceId,
     parentSessionId: parentRef.sessionId,
     prompt: input.prompt,
     sourceToolCallId: input.toolCallId,
+    ...(input.role ? { role: input.role } : {}),
+    ...(input.model ? { model: input.model } : {}),
+    ...(input.thinking ? { thinking: input.thinking } : {}),
   });
   const details: CreateChildThreadToolDetails = {
     action: createChildThreadAction,
@@ -560,6 +584,7 @@ async function createChildThreadToolResult(
     childSessionId: child.childSessionId,
     title: child.title,
     deliveryStatus,
+    ...modelChoiceDetails(modelChoice),
   };
 
   return {
@@ -1431,6 +1456,7 @@ function updateCreateChildThreadToolOutput(
   prompt: string,
   child: OrchestrationChildThread,
   deliveryStatus: CreatedChildThreadResult["deliveryStatus"],
+  modelChoice: ResolvedChildThreadModel,
 ): void {
   updateThreadToolOutput(store, event, {
     detail: `Created child thread: ${child.title}`,
@@ -1443,8 +1469,20 @@ function updateCreateChildThreadToolOutput(
       childSessionId: child.childSessionId,
       title: child.title,
       deliveryStatus,
+      ...modelChoiceDetails(modelChoice),
     },
   });
+}
+
+/** Tool details record the effective overrides so a replayed result recreates the same child. */
+function modelChoiceDetails(
+  choice: ResolvedChildThreadModel,
+): Pick<CreateChildThreadToolDetails, "role" | "model" | "thinking"> {
+  return {
+    ...(choice.role ? { role: choice.role } : {}),
+    ...(choice.initialModel ? { model: formatModelSelection(choice.initialModel) } : {}),
+    ...(choice.initialThinkingLevel ? { thinking: choice.initialThinkingLevel } : {}),
+  };
 }
 
 function updateThreadToolOutput(
@@ -1956,6 +1994,9 @@ function formatCreateChildThreadResult(result: CreateChildThreadToolDetails): st
     `childThreadId: ${result.childThreadId ?? ""}\n` +
     `childWorkspaceId: ${result.childWorkspaceId ?? ""}\n` +
     `childSessionId: ${result.childSessionId ?? ""}` +
+    (result.role ? `\nrole: ${result.role}` : "") +
+    `\nmodel: ${result.model ?? "default"}` +
+    `\nthinking: ${result.thinking ?? "default"}` +
     (result.deliveryStatus ? `\ninitialPrompt: ${result.deliveryStatus}` : "")
   );
 }

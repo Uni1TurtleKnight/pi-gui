@@ -5,6 +5,7 @@ import type {
   ExtensionFactory,
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
+import { childThreadThinkingLevels, describeChildRoles } from "./child-roles";
 
 export const createChildThreadToolName = "create_child_thread";
 export const createChildThreadAction = "pi_gui_create_child_thread";
@@ -41,7 +42,25 @@ export interface CreateChildThreadToolDetails {
   readonly childSessionId?: string;
   readonly title?: string;
   readonly deliveryStatus?: "running" | "responded";
+  /** Role preset the caller asked for, if any. */
+  readonly role?: string;
+  /** Effective `provider/modelId` override; absent when the child used the default model. */
+  readonly model?: string;
+  /** Effective thinking level override; absent when the child used the default level. */
+  readonly thinking?: string;
   readonly error?: string;
+}
+
+/** What a caller may ask of create_child_thread; role/model/thinking are resolved by the app. */
+export interface CreateChildThreadRequest {
+  readonly prompt: string;
+  readonly role?: string;
+  readonly model?: string;
+  readonly thinking?: string;
+}
+
+export interface CreateChildThreadInput extends CreateChildThreadRequest {
+  readonly toolCallId: string;
 }
 
 export interface OrchestrationThreadListEntry {
@@ -112,7 +131,7 @@ export interface OrchestrationRuntimeBridge {
   ) => Promise<AgentToolResult<ArchiveChildThreadsToolDetails>>;
   readonly createChildThread: (
     ctx: ExtensionContext,
-    input: { readonly prompt: string; readonly toolCallId: string },
+    input: CreateChildThreadInput,
   ) => Promise<AgentToolResult<CreateChildThreadToolDetails>>;
   readonly listThreads: (
     ctx: ExtensionContext,
@@ -138,15 +157,20 @@ type OrchestrationToolDetails =
 function createCreateChildThreadTool(
   bridge: OrchestrationRuntimeBridge,
 ): ToolDefinition<any, OrchestrationToolDetails> {
+  // Read once per session load so the model sees the roles it can pick from.
+  const roles = describeChildRoles();
   return {
     name: createChildThreadToolName,
     label: "Create child thread",
     description:
-      "Start a separate pi-gui child thread for a delegated investigation or implementation task.",
+      "Start a separate pi-gui child thread for a delegated investigation or implementation task. " +
+      "Optionally pick a role preset, or an explicit model and thinking level, for the child." +
+      (roles ? `\nAvailable roles:\n${roles}` : ""),
     promptSnippet: "create_child_thread: start a separate pi-gui child thread for delegated work.",
     promptGuidelines: [
       "Use create_child_thread when the user asks you to spin up, delegate to, or run a separate child thread.",
       "Keep the child prompt concrete and self-contained so the user can inspect the resulting thread.",
+      "Pass role when the user names a role preset; pass model or thinking only when the user asks for them. Omit all three to use the default model.",
     ],
     parameters: {
       type: "object",
@@ -155,15 +179,28 @@ function createCreateChildThreadTool(
           type: "string",
           description: "Concrete instructions for the child thread.",
         },
+        role: {
+          type: "string",
+          description: "Optional role preset name from the tool description.",
+        },
+        model: {
+          type: "string",
+          description: "Optional model as provider/modelId. Overrides the role preset.",
+        },
+        thinking: {
+          type: "string",
+          enum: [...childThreadThinkingLevels],
+          description: "Optional thinking level. Overrides the role preset.",
+        },
       },
       required: ["prompt"],
     },
     async execute(toolCallId, params, _signal, _onUpdate, ctx) {
-      const prompt = createChildThreadPromptFromParams(params);
-      if (!prompt) {
+      const request = createChildThreadRequestFromParams(params);
+      if (!request) {
         throw new Error("create_child_thread requires a non-empty prompt.");
       }
-      return bridge.createChildThread(ctx, { prompt, toolCallId });
+      return bridge.createChildThread(ctx, { ...request, toolCallId });
     },
   };
 }
@@ -367,22 +404,37 @@ export function createOrchestrationRuntimeExtension(
   };
 }
 
-export function createChildThreadPromptFromParams(params: unknown): string | undefined {
+export function createChildThreadRequestFromParams(
+  params: unknown,
+): CreateChildThreadRequest | undefined {
   if (!isRecord(params)) {
     return undefined;
   }
-  const prompt = typeof params.prompt === "string" ? params.prompt.trim() : "";
-  return prompt || undefined;
+  const prompt = stringParam(params, "prompt");
+  if (!prompt) {
+    return undefined;
+  }
+  const role = stringParam(params, "role");
+  const model = stringParam(params, "model");
+  const thinking = stringParam(params, "thinking");
+  return {
+    prompt,
+    ...(role ? { role } : {}),
+    ...(model ? { model } : {}),
+    ...(thinking ? { thinking } : {}),
+  };
 }
 
-export function createChildThreadPromptFromToolOutput(output: unknown): string | undefined {
+export function createChildThreadRequestFromToolOutput(
+  output: unknown,
+): CreateChildThreadRequest | undefined {
   if (!isRecord(output) || !isRecord(output.details)) {
     return undefined;
   }
   if (output.details.action !== createChildThreadAction) {
     return undefined;
   }
-  return createChildThreadPromptFromParams(output.details);
+  return createChildThreadRequestFromParams(output.details);
 }
 
 export function listThreadsRequestedFromToolOutput(output: unknown): boolean {

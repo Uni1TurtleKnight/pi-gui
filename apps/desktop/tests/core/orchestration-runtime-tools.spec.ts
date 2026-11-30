@@ -252,3 +252,108 @@ test("create_child_thread surfaces deterministic initial-prompt delivery failure
     await harness.close();
   }
 });
+
+test("create_child_thread starts the child on the role or explicit model and thinking level", async () => {
+  test.setTimeout(60_000);
+  const server = await startHangingOpenAiServer();
+  const userDataDir = await makeUserDataDir();
+  const agentDir = join(userDataDir, "agent");
+  const workspacePath = await makeWorkspace("orchestration-runtime-child-model");
+  const enabledModels = ["slow-test/slow", "slow-test/planner", "slow-test/coder"];
+  await seedAgentDir(agentDir, { withOpenAiAuth: false, withDefaultModel: false, enabledModels });
+  await writeFile(
+    join(agentDir, "settings.json"),
+    `${JSON.stringify({ defaultProvider: "slow-test", defaultModel: "slow", enabledModels }, null, 2)}\n`,
+  );
+  await writeFile(
+    join(agentDir, "models.json"),
+    `${JSON.stringify(
+      {
+        providers: {
+          "slow-test": {
+            baseUrl: server.baseUrl,
+            api: "openai-completions",
+            apiKey: "unused",
+            models: [
+              { id: "slow" },
+              { id: "planner", reasoning: true },
+              { id: "coder", reasoning: true },
+            ],
+          },
+        },
+      },
+      null,
+      2,
+    )}\n`,
+  );
+  await writeFile(
+    join(agentDir, "child-roles.json"),
+    `${JSON.stringify({ planner: { model: "slow-test/planner", thinking: "high" } }, null, 2)}\n`,
+  );
+  const harness = await launchDesktop(userDataDir, {
+    agentDir,
+    initialWorkspaces: [workspacePath],
+    scrubProviderEnv: true,
+    testMode: "background",
+  });
+
+  try {
+    const window = await harness.firstWindow();
+    await createNamedThread(window, "Parent model thread");
+    const parentRef = await selectedSessionRef(window);
+    const childConfig = async (toolCallId: string) => {
+      const state = await getDesktopState(window);
+      const child = state.orchestrationChildren.find(
+        (entry) => entry.sourceToolCallId === toolCallId,
+      );
+      return state.workspaces
+        .flatMap((ws) => ws.sessions)
+        .find((session) => session.id === child?.childSessionId)?.config;
+    };
+
+    const byRole = await runOrchestrationRuntimeTool(harness, {
+      toolName: "create_child_thread",
+      toolCallId: "child-by-role",
+      sessionRef: parentRef,
+      params: { prompt: "Plan the work.", role: "planner" },
+    });
+    expect(byRole.details).toMatchObject({
+      role: "planner",
+      model: "slow-test/planner",
+      thinking: "high",
+    });
+    await expect
+      .poll(() => childConfig("child-by-role"))
+      .toMatchObject({ provider: "slow-test", modelId: "planner", thinkingLevel: "high" });
+
+    const explicit = await runOrchestrationRuntimeTool(harness, {
+      toolName: "create_child_thread",
+      toolCallId: "child-explicit",
+      sessionRef: parentRef,
+      params: {
+        prompt: "Write the code.",
+        role: "planner",
+        model: "slow-test/coder",
+        thinking: "low",
+      },
+    });
+    expect(explicit.details).toMatchObject({ model: "slow-test/coder", thinking: "low" });
+    await expect
+      .poll(() => childConfig("child-explicit"))
+      .toMatchObject({ provider: "slow-test", modelId: "coder", thinkingLevel: "low" });
+
+    const childCount = (await getDesktopState(window)).orchestrationChildren.length;
+    await expect(
+      runOrchestrationRuntimeTool(harness, {
+        toolName: "create_child_thread",
+        toolCallId: "child-unknown-role",
+        sessionRef: parentRef,
+        params: { prompt: "Audit.", role: "auditor" },
+      }),
+    ).rejects.toThrow(/Unknown child role "auditor"/);
+    expect((await getDesktopState(window)).orchestrationChildren).toHaveLength(childCount);
+  } finally {
+    await harness.close();
+    await server.close();
+  }
+});

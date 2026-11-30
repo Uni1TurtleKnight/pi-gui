@@ -151,6 +151,7 @@ import {
   createOrchestrationOwner,
   type OrchestrationOwner,
 } from "../orchestration/app-store-orchestration";
+import type { CreateChildThreadInput } from "../orchestration/orchestration-runtime";
 import {
   createScheduledTaskOwner,
   isScheduledTaskInFlight,
@@ -1264,10 +1265,7 @@ export class DesktopAppStore {
     return state;
   }
 
-  async createChildThreadToolResult(
-    parentRef: SessionRef,
-    input: { readonly prompt: string; readonly toolCallId: string },
-  ) {
+  async createChildThreadToolResult(parentRef: SessionRef, input: CreateChildThreadInput) {
     await this.initialize();
     return this.orchestrationOwner.createChildThreadToolResult(parentRef, input);
   }
