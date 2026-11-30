@@ -206,6 +206,8 @@ export const en = {
   "settings.appearance.preset.gruvbox": "Warm retro contrast.",
   "settings.appearance.preset.github": "GitHub-style light and dark surfaces.",
   "settings.appearance.preset.vscode": "Familiar editor colours with blue accents.",
+  "settings.appearance.preset.prism":
+    "Obsidian glass with flowing light, pixel pets and a live status bar.",
   "settings.notifications.groupSystem": "System",
   "settings.notifications.groupSystem.description":
     "macOS decides whether pi-gui can show desktop notifications at all.",

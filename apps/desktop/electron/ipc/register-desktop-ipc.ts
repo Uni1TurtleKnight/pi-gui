@@ -68,6 +68,7 @@ import {
   expectExtensionActionRequest,
 } from "./request-validation";
 import { runExtensionAction, type AppOperationHost } from "../extensions/app-operations";
+import { UsageStatsCollector } from "../application/usage-stats";
 
 type StateOwner = Pick<
   DesktopAppStore,
@@ -291,6 +292,11 @@ export function registerDesktopIpc({
     }
   };
 
+  const usageStats = new UsageStatsCollector();
+  ipcMain.handle(desktopIpc.getUsageStats, (event) => {
+    windows.windowForSender(event.sender);
+    return usageStats.collect();
+  });
   ipcMain.handle(desktopIpc.ping, (event) => {
     windows.windowForSender(event.sender);
     return capabilities.ping();

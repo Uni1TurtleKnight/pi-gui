@@ -35,6 +35,7 @@ import {
 import type { ExtensionActionEffect, ExtensionActionRequest } from "../contracts/extension-actions";
 import type { ClipboardImageRead } from "../contracts/composer-attachments";
 import type { DesktopEditorList } from "../contracts/editors";
+import type { UsageStatsSnapshot } from "../contracts/usage-stats";
 import type { SaveTaskWorkbenchTemplateInput, TaskWorkbenchTemplate } from "../contracts/workbench";
 import type {
   TurnChangesInput,
@@ -620,6 +621,7 @@ contextBridge.exposeInMainWorld("piApp", {
   minimizeWindow: () => ipcRenderer.send(desktopIpc.minimizeWindow),
   closeWindow: () => ipcRenderer.send(desktopIpc.closeWindow),
   openExternal: (url: string) => ipcRenderer.invoke(desktopIpc.openExternal, url) as Promise<void>,
+  getUsageStats: () => ipcRenderer.invoke(desktopIpc.getUsageStats) as Promise<UsageStatsSnapshot>,
   getThemeMode: () =>
     ipcRenderer.invoke(desktopIpc.getThemeMode) as Promise<"system" | "light" | "dark">,
   getResolvedTheme: () =>

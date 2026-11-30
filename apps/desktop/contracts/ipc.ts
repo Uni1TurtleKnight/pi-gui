@@ -14,6 +14,7 @@ import type {
   SessionTreeSnapshot,
 } from "@pi-gui/session-driver/types";
 import type { ClipboardImageRead } from "./composer-attachments";
+import type { UsageStatsSnapshot } from "./usage-stats";
 import type { DesktopEditorList } from "./editors";
 import type { SessionRef } from "@pi-gui/session-driver/types";
 import type { SaveTaskWorkbenchTemplateInput, TaskWorkbenchTemplate } from "./workbench";
@@ -242,6 +243,7 @@ export const desktopIpc = {
   themeChanged: "pi-gui:theme-changed",
   windowFocused: "pi-gui:window-focused",
   ping: "app:ping",
+  getUsageStats: "pi-gui:get-usage-stats",
   openExternal: "app:open-external",
   relaunchApplication: "pi-gui:relaunch-application",
 } as const;
@@ -939,4 +941,6 @@ export interface PiDesktopApi {
   /** The window came back to the foreground, so outside changes (edits, git) may need rereading. */
   onWindowFocused(listener: () => void): () => void;
   relaunchApplication(): Promise<void>;
+  /** 首页用量面板：按日期和模型汇总的 token 用量。 */
+  getUsageStats(): Promise<UsageStatsSnapshot>;
 }

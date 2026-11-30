@@ -25,6 +25,7 @@ const PRESET_DESCRIPTION_KEYS: Readonly<Record<ThemePresetId, MessageKey>> = {
   gruvbox: "settings.appearance.preset.gruvbox",
   github: "settings.appearance.preset.github",
   vscode: "settings.appearance.preset.vscode",
+  prism: "settings.appearance.preset.prism",
 };
 
 export function SettingsAppearanceSection({

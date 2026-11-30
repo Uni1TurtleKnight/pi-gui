@@ -1,6 +1,7 @@
 import {
   useEffect,
   useRef,
+  useState,
   type ClipboardEvent,
   type DragEvent,
   type KeyboardEvent,
@@ -30,6 +31,9 @@ import type {
 } from "../settings/model-onboarding";
 import { ModelSelector } from "../conversation/model-selector";
 import { ExtensionFlagsSelector } from "./extension-flags-selector";
+import { UsageDashboard } from "../prism/usage-dashboard";
+import { usePrismActive } from "../prism/use-prism";
+import { PrismSparkIcon } from "../prism/prism-spark-icon";
 
 interface NewThreadViewProps {
   readonly workspaces: readonly WorkspaceRecord[];
@@ -125,6 +129,8 @@ export function NewThreadView({
   onSubmit,
 }: NewThreadViewProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const prism = usePrismActive();
+  const [userName, setUserName] = useState("");
   const workspace = workspaces.find((entry) => entry.id === selectedWorkspaceId);
 
   useEffect(() => {
@@ -156,30 +162,47 @@ export function NewThreadView({
     );
   }
 
+  const workspacePicker = (
+    <label className="new-thread__workspace-picker">
+      <span className="sr-only">Workspace</span>
+      <select
+        className="new-thread__workspace"
+        value={workspace.id}
+        onChange={(event) => onSelectWorkspace(event.target.value)}
+      >
+        {workspaces.map((entry) => (
+          <option key={entry.id} value={entry.id}>
+            {entry.name}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+
   return (
-    <section className="canvas canvas--new-thread">
+    <section className={`canvas canvas--new-thread${prism ? " canvas--prism" : ""}`}>
       <div className="new-thread">
-        <div className="new-thread__hero">
-          <div className="new-thread__logo" data-testid="new-thread-logo">
-            <PiLogoMark />
+        {prism ? (
+          <div className="prism-home">
+            <div className="prism-home__greeting">
+              <span className="prism-home__mark" aria-hidden="true">
+                <PrismSparkIcon />
+              </span>
+              <h1 className="prism-home__title">接下来做什么{userName ? `，${userName}` : ""}？</h1>
+              {workspacePicker}
+            </div>
+            <UsageDashboard api={window.piApp} onUserName={setUserName} />
           </div>
-          <div className="new-thread__eyebrow">New thread</div>
-          <h1 className="new-thread__title">Let&apos;s build</h1>
-          <label className="new-thread__workspace-picker">
-            <span className="sr-only">Workspace</span>
-            <select
-              className="new-thread__workspace"
-              value={workspace.id}
-              onChange={(event) => onSelectWorkspace(event.target.value)}
-            >
-              {workspaces.map((entry) => (
-                <option key={entry.id} value={entry.id}>
-                  {entry.name}
-                </option>
-              ))}
-            </select>
-          </label>
-        </div>
+        ) : (
+          <div className="new-thread__hero">
+            <div className="new-thread__logo" data-testid="new-thread-logo">
+              <PiLogoMark />
+            </div>
+            <div className="new-thread__eyebrow">New thread</div>
+            <h1 className="new-thread__title">Let&apos;s build</h1>
+            {workspacePicker}
+          </div>
+        )}
 
         <div className="new-thread__composer composer">
           <div className="conversation conversation--composer">

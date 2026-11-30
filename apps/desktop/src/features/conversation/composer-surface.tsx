@@ -29,11 +29,14 @@ import {
 } from "../../ui/icons";
 import { ImageAttachmentThumb } from "./image-attachment-thumb";
 import { QueuedComposerMessages } from "./queued-composer-messages";
+import { PrismComposerFx } from "../prism/prism-composer-fx";
 
 type ExtensionMentionOption = Extract<MentionOption, { kind: "extension" }>;
 type FileMentionOption = Extract<MentionOption, { kind: "file" }>;
 
 interface ComposerSurfaceProps {
+  /** 会话正在生成：Prism 主题下流光加速、宠物走动。 */
+  readonly fxBusy?: boolean;
   readonly lastError?: string;
   readonly activeSlashCommand?: ComposerSlashCommand;
   readonly activeSlashCommandMeta?: string;
@@ -83,6 +86,7 @@ interface ComposerSurfaceProps {
 }
 
 export function ComposerSurface({
+  fxBusy = false,
   lastError,
   activeSlashCommand,
   activeSlashCommandMeta,
@@ -181,6 +185,7 @@ export function ComposerSurface({
       onDrop={handleDrop}
       onDragOver={handleDragOver}
     >
+      <PrismComposerFx busy={fxBusy} attentive={composerDraft.length > 0} />
       {isDragActive ? (
         <div className="composer__drop-indicator" data-testid="composer-drop-indicator">
           Drop images or files to attach

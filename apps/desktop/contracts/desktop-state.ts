@@ -39,6 +39,7 @@ export const themePresetIds = [
   "gruvbox",
   "github",
   "vscode",
+  "prism",
 ] as const;
 export type ThemePresetId = (typeof themePresetIds)[number];
 export type ModelSettingsScopeMode = "app-global" | "per-repo";

@@ -95,6 +95,7 @@ import { useComposerDraftSync } from "../features/conversation/hooks/use-compose
 import { useSessionComposer } from "../features/conversation/hooks/use-session-composer";
 import { useTranscriptAnnotations } from "../features/conversation/annotations/use-transcript-annotations";
 import { SidebarDrawerBackdrop, useNarrowSidebarDrawer } from "../features/threads/sidebar-drawer";
+import { PrismTopbarStatus } from "../features/prism/prism-status";
 
 export default function App() {
   const desktop = useDesktopAppState();
@@ -1042,6 +1043,7 @@ export default function App() {
             snapshot.activeView === "threads" && selectedSession ? displayedSessionTitle : undefined
           }
         >
+          <PrismTopbarStatus snapshot={snapshot} transcript={activeTranscript} />
           {snapshot.activeView === "threads" && selectedWorkspace && selectedSession ? (
             <ChatHeaderActions
               actions={selectedThreadActions}

@@ -168,6 +168,21 @@ export const themePresets: readonly ThemePreset[] = [
       },
     },
   },
+  {
+    // TurtlePi 自定义主题：深色磨砂底色，同时开启流光输入框、像素宠物和状态栏特效。
+    id: "prism",
+    name: "Prism",
+    variants: {
+      light: {
+        seed: seed("#ffffff", "#1d1e26", "#6d5dfc", "#1f9d55", "#d64560", "#c47f0a"),
+        syntaxTheme: "github-light-default",
+      },
+      dark: {
+        seed: seed("#1a1b26", "#ececf1", "#8fa2ff", "#3ddc84", "#ff5d73", "#f5a524"),
+        syntaxTheme: "tokyo-night",
+      },
+    },
+  },
 ];
 
 export function themePreset(presetId: ThemePresetId): ThemePreset {

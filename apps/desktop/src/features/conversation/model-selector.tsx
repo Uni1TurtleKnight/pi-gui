@@ -6,6 +6,8 @@ import {
   THINKING_OPTIONS,
   type ComposerModelOption,
 } from "./composer-commands";
+import { PrismReasoningSlider } from "../prism/prism-reasoning-slider";
+import { usePrismActive } from "../prism/use-prism";
 
 interface ModelSelectorProps {
   readonly runtime: RuntimeSnapshot | undefined;
@@ -39,6 +41,7 @@ export function ModelSelector({
   onSetThinking,
 }: ModelSelectorProps) {
   const [open, setOpen] = useState<OpenDropdown>("none");
+  const prism = usePrismActive();
   const [modelFilter, setModelFilter] = useState("");
   const containerRef = useRef<HTMLDivElement | null>(null);
 
@@ -159,6 +162,14 @@ export function ModelSelector({
                   ) : null}
                 </>
               ) : null}
+              {prism && thinkingLevel ? (
+                <PrismReasoningSlider
+                  levels={THINKING_OPTIONS}
+                  value={thinkingLevel}
+                  disabled={disabled}
+                  onChange={onSetThinking}
+                />
+              ) : null}
             </div>
           ) : null}
         </span>
@@ -178,8 +189,16 @@ export function ModelSelector({
               className={`model-selector__dropdown ${dropdownPlacement === "below" ? "model-selector__dropdown--below" : ""}`}
               onWheel={(event) => event.stopPropagation()}
             >
+              {prism ? (
+                <PrismReasoningSlider
+                  levels={THINKING_OPTIONS}
+                  value={thinkingLevel}
+                  disabled={disabled}
+                  onChange={onSetThinking}
+                />
+              ) : null}
               <div className="model-selector__group-title">Thinking Level</div>
-              {THINKING_OPTIONS.map((option) => {
+              {(prism ? [] : THINKING_OPTIONS).map((option) => {
                 const isActive = option.value === thinkingLevel;
                 return (
                   <button

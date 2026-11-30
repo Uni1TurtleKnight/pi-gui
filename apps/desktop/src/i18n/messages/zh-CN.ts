@@ -187,6 +187,7 @@ export const zhCN: Partial<Messages> = {
   "settings.appearance.preset.gruvbox": "温暖的复古对比色。",
   "settings.appearance.preset.github": "GitHub 风格的浅色与深色界面。",
   "settings.appearance.preset.vscode": "熟悉的编辑器配色与蓝色点缀。",
+  "settings.appearance.preset.prism": "黑曜石磨砂质感，带流光输入框、像素宠物和实时状态栏。",
   "settings.notifications.groupSystem": "系统",
   "settings.notifications.groupSystem.description": "pi-gui 能否显示桌面通知完全由 macOS 决定。",
   "settings.notifications.access.title": "macOS 通知权限",

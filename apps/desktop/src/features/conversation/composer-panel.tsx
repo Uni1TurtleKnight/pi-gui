@@ -162,6 +162,7 @@ export function ComposerPanel({
       <div className="conversation conversation--composer" inert={preparingTaskDraft}>
         <ExtensionNotices notices={extensionNotices} />
         <ComposerSurface
+          fxBusy={selectedSession.status === "running"}
           lastError={lastError}
           activeSlashCommand={activeSlashCommand}
           activeSlashCommandMeta={activeSlashCommandMeta}
