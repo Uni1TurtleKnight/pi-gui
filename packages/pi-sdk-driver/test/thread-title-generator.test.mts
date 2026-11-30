@@ -173,3 +173,178 @@ await test("generateThreadTitle returns null without falling back when selected 
   assert.equal(missingAuthTitle, null);
   assert.equal(fallbackCalled, false);
 });
+
+await test("generateThreadTitle reroutes subprocess bridge providers to lightest direct model with thinking off", async () => {
+  const { agentDir, workspace } = await createTitleTestEnv();
+  let bridgeCalled = false;
+  const seenCalls: Array<{ provider: string; modelId: string; reasoning: unknown }> = [];
+
+  const driver = new PiSdkDriver({
+    agentDir,
+    builtinExtensions: [
+      {
+        name: "bridge-and-direct-providers",
+        displayName: "Bridge And Direct Providers",
+        factory: (pi) => {
+          pi.registerProvider("antigravity", {
+            baseUrl: "http://localhost:9/v1",
+            apiKey: "bridge-placeholder-key",
+            api: "antigravity-api",
+            models: [
+              {
+                id: "gemini-4-neon",
+                name: "Gemini 4 Neon",
+                reasoning: true,
+                input: ["text"],
+                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+                contextWindow: 128000,
+                maxTokens: 16384,
+              },
+            ],
+            streamSimple: (model) => {
+              bridgeCalled = true;
+              return createStaticStream("Should not spawn agy")(model);
+            },
+          });
+          pi.registerProvider("direct-http", {
+            baseUrl: "http://localhost:9/v1",
+            apiKey: "direct-key",
+            api: "direct-http-api",
+            models: [
+              {
+                id: "gpt-heavy",
+                name: "GPT Heavy",
+                reasoning: true,
+                input: ["text"],
+                cost: { input: 8, output: 40, cacheRead: 0, cacheWrite: 0 },
+                contextWindow: 128000,
+                maxTokens: 16384,
+              },
+              {
+                id: "gpt-6-luna",
+                name: "GPT 6 Luna",
+                reasoning: true,
+                input: ["text"],
+                cost: { input: 0.1, output: 0.5, cacheRead: 0, cacheWrite: 0 },
+                contextWindow: 128000,
+                maxTokens: 16384,
+              },
+            ],
+            streamSimple: (model, _context, options) => {
+              seenCalls.push({
+                provider: model.provider,
+                modelId: model.id,
+                reasoning: options?.reasoning,
+              });
+              return createStaticStream("排查代理延迟")(model);
+            },
+          });
+        },
+      },
+    ],
+  });
+
+  const title = await driver.generateThreadTitle(workspace, {
+    prompt: "为什么发一个你好要等这么久",
+    model: { provider: "antigravity", modelId: "gemini-4-neon" },
+    thinkingLevel: "high",
+  });
+
+  assert.equal(title, "排查代理延迟");
+  assert.equal(bridgeCalled, false);
+  assert.deepEqual(seenCalls, [
+    { provider: "direct-http", modelId: "gpt-6-luna", reasoning: undefined },
+  ]);
+});
+
+await test("generateThreadTitle falls back locally for subprocess bridge providers when no direct model is available", async () => {
+  const { agentDir, workspace } = await createTitleTestEnv();
+  let bridgeCalled = false;
+
+  const driver = new PiSdkDriver({
+    agentDir,
+    builtinExtensions: [
+      {
+        name: "bridge-only-provider",
+        displayName: "Bridge Only Provider",
+        factory: (pi) => {
+          pi.registerProvider("antigravity", {
+            baseUrl: "http://localhost:9/v1",
+            apiKey: "bridge-placeholder-key",
+            api: "antigravity-api",
+            models: [
+              {
+                id: "gemini-4-neon",
+                name: "Gemini 4 Neon",
+                reasoning: true,
+                input: ["text"],
+                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+                contextWindow: 128000,
+                maxTokens: 16384,
+              },
+            ],
+            streamSimple: (model) => {
+              bridgeCalled = true;
+              return createStaticStream("Should not run")(model);
+            },
+          });
+        },
+      },
+    ],
+  });
+
+  const title = await driver.generateThreadTitle(workspace, {
+    prompt: "# 排查代理延迟\n第二行详细日志",
+    model: { provider: "antigravity", modelId: "gemini-4-neon" },
+    thinkingLevel: "high",
+  });
+
+  assert.equal(bridgeCalled, false);
+  assert.equal(title, "排查代理延迟");
+});
+
+await test("generateThreadTitle disables thinking even when direct model receives high thinkingLevel", async () => {
+  const { agentDir, workspace } = await createTitleTestEnv();
+  const seenReasoning: unknown[] = [];
+
+  const driver = new PiSdkDriver({
+    agentDir,
+    builtinExtensions: [
+      {
+        name: "direct-reasoning-provider",
+        displayName: "Direct Reasoning Provider",
+        factory: (pi) => {
+          pi.registerProvider("direct-reasoning", {
+            baseUrl: "http://localhost:9/v1",
+            apiKey: "direct-key",
+            api: "direct-reasoning-api",
+            models: [
+              {
+                id: "reasoning-model",
+                name: "Reasoning Model",
+                reasoning: true,
+                input: ["text"],
+                cost: { input: 1, output: 5, cacheRead: 0, cacheWrite: 0 },
+                contextWindow: 128000,
+                maxTokens: 16384,
+              },
+            ],
+            streamSimple: (model, _context, options) => {
+              seenReasoning.push(options?.reasoning);
+              return createStaticStream("Fast title")(model);
+            },
+          });
+        },
+      },
+    ],
+  });
+
+  const title = await driver.generateThreadTitle(workspace, {
+    prompt: "hello",
+    model: { provider: "direct-reasoning", modelId: "reasoning-model" },
+    thinkingLevel: "high",
+  });
+
+  assert.equal(title, "Fast title");
+  assert.deepEqual(seenReasoning, [undefined]);
+});
