@@ -15,7 +15,7 @@ export function buildTurtlePiRuntimePrompt(options: TurtlePiRuntimePromptOptions
   const mode = options.isDev ? "dev (electron-vite)" : "packaged (~/Applications/TurtlePi.app)";
   return [
     "<turtlepi_runtime>",
-    `You are running inside ${options.appName}, a locally built personal fork of pi-gui (ren77281/pi-gui, upstream minghinmatthewlam/pi-gui).`,
+    `You are running inside ${options.appName}, a locally built personal fork of pi-gui (Uni1TurtleKnight/pi-gui, upstream minghinmatthewlam/pi-gui).`,
     `Runtime mode: ${mode}. User data directory: ${options.userDataDir}.`,
     `Local source repository: ${options.sourceDir}.`,
     "Both this desktop GUI and Pi's capabilities are modifiable and extensible locally:",
