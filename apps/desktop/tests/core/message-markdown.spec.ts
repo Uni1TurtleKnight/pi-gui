@@ -248,9 +248,23 @@ test("restored transcripts collapse skill blocks and code blocks copy their text
     await codeBlock.hover();
     const copyButton = codeBlock.getByTestId("code-block-copy");
     await expect(copyButton).toBeVisible();
+    const expectCenteredIcon = async () => {
+      const offset = await copyButton.evaluate((button) => {
+        const outer = button.getBoundingClientRect();
+        const icon = button.querySelector("svg")!.getBoundingClientRect();
+        return {
+          x: Math.abs(icon.x + icon.width / 2 - (outer.x + outer.width / 2)),
+          y: Math.abs(icon.y + icon.height / 2 - (outer.y + outer.height / 2)),
+        };
+      });
+      expect(offset.x).toBeLessThanOrEqual(0.5);
+      expect(offset.y).toBeLessThanOrEqual(0.5);
+    };
+    await expectCenteredIcon();
     await secondRun.electronApp.evaluate(({ clipboard }) => clipboard.writeText(""));
     await copyButton.click();
     await expect(copyButton).toHaveAttribute("aria-label", "Copied");
+    await expectCenteredIcon();
     await expect
       .poll(() => secondRun.electronApp.evaluate(({ clipboard }) => clipboard.readText()))
       .toBe("echo copied-code");

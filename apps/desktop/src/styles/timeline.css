@@ -887,6 +887,8 @@
   right: 6px;
   width: 26px;
   height: 26px;
+  /* 清除浏览器默认按钮内边距，避免图标宽于内容区而向右溢出。 */
+  padding: 0;
   color: var(--muted-soft);
   background: var(--code-block-bg);
   opacity: 0;
