@@ -411,6 +411,12 @@ function AnnotationEditor({
           if (event.key === "Enter" && !event.nativeEvent.isComposing) {
             event.preventDefault();
             finish(true);
+            // Enter confirms the comment, so a second Enter should send the message rather
+            // than land on the page body once this box unmounts.
+            const composer = document.querySelector<HTMLTextAreaElement>(
+              ".composer__surface textarea",
+            );
+            requestAnimationFrame(() => composer?.focus());
           } else if (event.key === "Escape") {
             event.preventDefault();
             event.stopPropagation();
