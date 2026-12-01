@@ -204,7 +204,11 @@ export function ComposerPanel({
           onEnableMentionExtension={onEnableMentionExtension}
           textareaLabel="Composer"
           textareaTestId="composer"
-          textareaPlaceholder="Ask pi to inspect the repo, run a fix, or continue the current thread..."
+          textareaPlaceholder={
+            selectedSession.status === "running"
+              ? "Running… type to queue a follow-up, or click Stop to end the run"
+              : "Ask pi to inspect the repo, run a fix, or continue the current thread..."
+          }
           pinnedCards={pinnedCards}
           extensionDock={extensionDock}
           extensionDockExpanded={extensionDockExpanded}
