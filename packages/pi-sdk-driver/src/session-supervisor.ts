@@ -89,6 +89,7 @@ import {
   chainRecoveringEventQueue,
   createWorkspaceRef,
   deriveSessionConfig,
+  lastModelChoice,
   deriveWorkspaceTitle,
   determineRunOutcome,
   displayMessagesFromSession,
@@ -1773,13 +1774,26 @@ export class SessionSupervisor {
 
     let runtime: AgentSessionRuntime;
     try {
-      runtime = await this.createAgentSessionRuntimeImpl(
-        this.baseCreateOptions(
+      const sessionManager = SessionManager.open(sessionFile);
+      // Pi restores the model only if its provider already counts as configured. A provider that
+      // checks credentials asynchronously (an extension's login lookup) does not yet, so pi falls
+      // back to another provider's model, persists that reply, and the choice is lost. Resolve
+      // the chosen model ourselves; a model that is really unusable fails when a message is sent
+      // instead of being swapped for another one unnoticed.
+      const chosen = lastModelChoice(sessionManager.getBranch());
+      runtime = await this.createAgentSessionRuntimeImpl({
+        ...this.baseCreateOptions(
           workspace,
-          SessionManager.open(sessionFile),
+          sessionManager,
           this.extensionFlagValuesForSession?.(sessionRef),
         ),
-      );
+        ...(chosen
+          ? {
+              resolveInitialModel: (modelRuntime: ModelRuntime) =>
+                modelRuntime.getModel(chosen.provider, chosen.modelId),
+            }
+          : {}),
+      });
     } catch (error) {
       await this.releaseLeasePath(leasePath);
       throw error;

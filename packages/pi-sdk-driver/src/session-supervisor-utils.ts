@@ -152,15 +152,44 @@ export function buildSnapshot(source: SnapshotSource): SessionSnapshot {
   };
 }
 
+interface BranchEntryLike {
+  readonly type: string;
+  readonly provider?: string;
+  readonly modelId?: string;
+}
+
+/**
+ * The model the user last chose for a session: its latest `model_change` entry.
+ *
+ * Pi's own session context takes the model of the latest assistant reply instead. That is the
+ * model that answered, which is only the chosen one until pi falls back (for example to a default
+ * provider's model while the chosen provider's credentials are still being checked). The fallback
+ * reply is then persisted, and from the next restore on it reads as the session's model, so a
+ * one-time fallback becomes permanent. The explicit choice is not touched by replies.
+ */
+export function lastModelChoice(
+  branch: readonly BranchEntryLike[],
+): { provider: string; modelId: string } | undefined {
+  for (let index = branch.length - 1; index >= 0; index--) {
+    const entry = branch[index]!;
+    if (entry.type === "model_change" && entry.provider && entry.modelId) {
+      return { provider: entry.provider, modelId: entry.modelId };
+    }
+  }
+  return undefined;
+}
+
 export function deriveSessionConfig(sessionManager: {
   buildSessionContext(): {
     thinkingLevel: string;
     model: { provider: string; modelId: string } | null;
   };
+  getBranch?(): readonly BranchEntryLike[];
 }): SessionConfig | undefined {
   const context = sessionManager.buildSessionContext();
+  const model = lastModelChoice(sessionManager.getBranch?.() ?? []) ?? context.model;
   const config: SessionConfig = {
-    ...(context.model ? { provider: context.model.provider, modelId: context.model.modelId } : {}),
+    ...(model ? { provider: model.provider, modelId: model.modelId } : {}),
     ...(context.thinkingLevel && context.thinkingLevel !== "off"
       ? { thinkingLevel: context.thinkingLevel }
       : {}),
