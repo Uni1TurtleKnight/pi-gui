@@ -64,7 +64,7 @@
 
 /*
  * 流光边框：常亮的淡彩底圈 + 沿周长匀速游走的彗星。
- * 彗星三段虚线终点对齐、越短越亮；pathLength=100，长度和位移都按周长百分比计。
+ * 彗星是一叠终点对齐的虚线，叠加出连续渐隐的尾巴；pathLength=100，长度和位移都按周长百分比计。
  */
 svg.prism-border {
   position: absolute;
@@ -98,14 +98,6 @@ svg.prism-border {
 .prism-border__comet {
   stroke-linecap: round;
   animation: prism-comet 9s linear infinite;
-}
-
-.prism-border__comet--tail {
-  stroke-opacity: 0.28;
-}
-
-.prism-border__comet--body {
-  stroke-opacity: 0.6;
 }
 
 .composer__surface:focus-within > .prism-border {
@@ -370,17 +362,35 @@ svg.prism-border {
   animation-delay: calc(var(--pet-delay) * 3);
 }
 
-/* 水晶道具：参照 habitat crystal，带呼吸的棱镜光晕和地面反光。 */
-.prism-pet--crystal {
+/*
+ * 栖息地摆件：固定落地的小物件，宽 24px、底部对齐，不跟着宠物走。
+ * 只有发光的摆件（data-habitat-light）带呼吸的柔光和地面反光；暖色偏琥珀，棱镜类偏蓝紫。
+ */
+.prism-pet--habitat {
   cursor: default;
 }
 
-.prism-pet--crystal .prism-pet__body {
+.prism-pet--habitat .prism-pet__body {
   animation: none;
 }
 
-.prism-pet--crystal::before,
-.prism-pet--crystal::after {
+/* 跨小时换摆件时从地面弹出来。 */
+.prism-pet--habitat[data-swap] .prism-pet__body {
+  animation: prism-habitat-pop 520ms cubic-bezier(0.3, 1.5, 0.5, 1) both;
+}
+
+.prism-pet--habitat[data-habitat-light] {
+  --habitat-core: 164, 208, 255;
+  --habitat-edge: 155, 114, 203;
+}
+
+.prism-pet--habitat[data-habitat-light="warm"] {
+  --habitat-core: 255, 190, 100;
+  --habitat-edge: 255, 120, 60;
+}
+
+.prism-pet--habitat[data-habitat-light]::before,
+.prism-pet--habitat[data-habitat-light]::after {
   content: "";
   position: absolute;
   left: 50%;
@@ -389,7 +399,7 @@ svg.prism-border {
   animation: prism-habitat-breath 4.8s ease-in-out infinite;
 }
 
-.prism-pet--crystal::before {
+.prism-pet--habitat[data-habitat-light]::before {
   top: 38%;
   width: 52px;
   height: 50px;
@@ -397,28 +407,28 @@ svg.prism-border {
   transform: translate(-50%, -50%);
   background: radial-gradient(
     circle closest-side,
-    rgba(164, 208, 255, 0.36) 0%,
-    rgba(164, 208, 255, 0.16) 34%,
-    rgba(155, 114, 203, 0.06) 62%,
-    rgba(155, 114, 203, 0) 90%
+    rgba(var(--habitat-core), 0.36) 0%,
+    rgba(var(--habitat-core), 0.16) 34%,
+    rgba(var(--habitat-edge), 0.06) 62%,
+    rgba(var(--habitat-edge), 0) 90%
   );
 }
 
-.prism-pet--crystal::after {
+.prism-pet--habitat[data-habitat-light]::after {
   bottom: -2px;
   width: 60px;
   height: 8px;
   transform: translateX(-50%);
   background: radial-gradient(
     ellipse closest-side,
-    rgba(164, 208, 255, 0.3) 0%,
-    rgba(155, 114, 203, 0.12) 44%,
-    rgba(155, 114, 203, 0) 82%
+    rgba(var(--habitat-core), 0.3) 0%,
+    rgba(var(--habitat-edge), 0.12) 44%,
+    rgba(var(--habitat-edge), 0) 82%
   );
 }
 
 /* 打盹：换成趴下的帧，身体慢慢起伏。 */
-.prism-pets[data-mood="sleep"] .prism-pet:not(.prism-pet--crystal) .prism-pet__body {
+.prism-pets[data-mood="sleep"] .prism-pet:not(.prism-pet--habitat) .prism-pet__body {
   animation: prism-snore 3.2s ease-in-out infinite;
 }
 
@@ -456,11 +466,11 @@ svg.prism-border {
   animation: none;
 }
 
-.prism-pets[data-mood="busy"] .prism-pet--crystal .prism-pet__body {
+.prism-pets[data-mood="busy"] .prism-pet--habitat .prism-pet__body {
   animation: none;
 }
 
-.prism-pets[data-mood="busy"] .prism-pet--crystal::before {
+.prism-pets[data-mood="busy"] .prism-pet--habitat[data-habitat-light]::before {
   animation-duration: 1.2s;
 }
 
@@ -489,7 +499,7 @@ svg.prism-border {
   animation-delay: calc(var(--pet-delay) * 0.4);
 }
 
-.prism-pets[data-hop] .prism-pet:not(.prism-pet--crystal)::after {
+.prism-pets[data-hop] .prism-pet:not(.prism-pet--habitat)::after {
   content: "";
   position: absolute;
   left: 50%;
@@ -502,84 +512,6 @@ svg.prism-border {
   pointer-events: none;
   animation: prism-pet-hop-shadow 680ms ease-out both;
   animation-delay: calc(var(--pet-delay) * 0.4);
-}
-
-/* ---- 昼夜栖息地：宠物头顶的天色道具 -------------------------------------- */
-
-/* 放在 Clawd 左上方，和宠物头顶的表情气泡错开，不会被看成表情。 */
-.prism-pets__sky {
-  position: absolute;
-  right: 214px;
-  bottom: 30px;
-  width: 0;
-  height: 0;
-  pointer-events: none;
-}
-
-.prism-sky__body,
-.prism-sky__star {
-  position: absolute;
-  right: 0;
-  bottom: 0;
-  line-height: 0;
-}
-
-.prism-sky__body {
-  animation: prism-sky-float 6s ease-in-out infinite;
-}
-
-.prism-sky__body--sun {
-  filter: drop-shadow(0 0 6px rgba(255, 209, 102, 0.55));
-}
-
-.prism-sky__body--setting {
-  bottom: -10px;
-  filter: drop-shadow(0 0 8px rgba(255, 138, 107, 0.6));
-}
-
-.prism-sky__body--moon {
-  filter: drop-shadow(0 0 6px rgba(245, 230, 168, 0.5));
-}
-
-.prism-sky__star {
-  opacity: 0.2;
-  animation: prism-twinkle-star 3.2s ease-in-out infinite;
-}
-
-.prism-sky__star--0 {
-  right: 26px;
-  bottom: 6px;
-}
-
-.prism-sky__star--1 {
-  right: -16px;
-  bottom: 18px;
-  animation-delay: 1.1s;
-}
-
-.prism-sky__star--2 {
-  right: 44px;
-  bottom: 20px;
-  animation-delay: 2.1s;
-}
-
-/* 水晶的环境光跟着天色走：夜里偏紫更亮，黄昏偏暖。 */
-.prism-pets[data-daypart="night"] .prism-pet--crystal::before {
-  background: radial-gradient(
-    circle closest-side,
-    rgba(169, 140, 255, 0.42) 0%,
-    rgba(120, 140, 255, 0.18) 38%,
-    rgba(120, 100, 220, 0) 90%
-  );
-}
-
-.prism-pets[data-daypart="dusk"] .prism-pet--crystal::before {
-  background: radial-gradient(
-    circle closest-side,
-    rgba(255, 180, 140, 0.34) 0%,
-    rgba(255, 120, 150, 0.14) 40%,
-    rgba(155, 114, 203, 0) 90%
-  );
 }
 
 /* ---- 顶栏实时状态 -------------------------------------------------------- */
@@ -1263,6 +1195,21 @@ svg.prism-border {
   }
 }
 
+@keyframes prism-habitat-pop {
+  0% {
+    opacity: 0;
+    transform: translateY(8px) scale(0.7, 1.2);
+  }
+  60% {
+    opacity: 1;
+    transform: translateY(-3px) scale(1.08, 0.92);
+  }
+  100% {
+    opacity: 1;
+    transform: none;
+  }
+}
+
 @keyframes prism-pet-hop-shadow {
   0%,
   50% {
@@ -1276,26 +1223,6 @@ svg.prism-border {
   100% {
     opacity: 0.6;
     transform: none;
-  }
-}
-
-@keyframes prism-sky-float {
-  0%,
-  100% {
-    transform: translateY(0);
-  }
-  50% {
-    transform: translateY(-2px);
-  }
-}
-
-@keyframes prism-twinkle-star {
-  0%,
-  100% {
-    opacity: 0.2;
-  }
-  50% {
-    opacity: 1;
   }
 }
 
@@ -1449,8 +1376,6 @@ svg.prism-border {
   .prism-pet__frames > svg,
   .prism-status__ring,
   .prism-status__dot,
-  .prism-sky__body,
-  .prism-sky__star,
   .prism-pet::after {
     animation: none !important;
   }

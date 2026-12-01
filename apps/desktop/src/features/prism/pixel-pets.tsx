@@ -8,6 +8,13 @@ import {
 } from "./pet-patrol";
 import type { AuraPhase } from "./prism-aura";
 import { flashAttribute } from "./prism-motion";
+import {
+  HABITAT_LIGHT,
+  HABITAT_PALETTE,
+  HABITAT_SPRITES,
+  pickHabitat,
+  type HabitatMode,
+} from "./prism-habitat";
 
 /*
  * 趴在输入框上沿的像素宠物。造型参照 Obsidian Prism 的 Clawd 像素语法（16 列网格、
@@ -15,7 +22,7 @@ import { flashAttribute } from "./prism-motion";
  * 空闲眨眼呼吸与打盹用 CSS 关键帧，生成时由 JS 步进巡逻并执行最小间距分离、碰面掉头与撑跳越过。
  */
 
-type PetId = "clawd" | "cat" | "crystal";
+type PetId = "clawd" | "cat" | "habitat";
 type Mood = "idle" | "sleep" | "busy";
 type Eyes = "open" | "shut" | "happy";
 
@@ -25,20 +32,12 @@ const SLEEP_AFTER_MS = 20_000;
 const HAPPY_MS = 1800;
 /** 换会话的潜下-蹦出总时长，和 prism.css 的 prism-pet-hop 对齐（含最大错峰延迟）。 */
 const HOP_MS = 1100;
-const DAYPART_CHECK_MS = 10 * 60_000;
+const HABITAT_CHECK_MS = 10 * 60_000;
 let lastPetSessionKey: string | null = null;
 
-const PALETTES: Record<PetId, Readonly<Record<string, string>>> = {
+const PALETTES: Record<"clawd" | "cat", Readonly<Record<string, string>>> = {
   clawd: { "#": "#d97757", s: "#bf684c", o: "#141413" },
   cat: { "#": "#947fd6", s: "#735eb5", o: "#141413" },
-  crystal: {
-    E: "#d6e8ff",
-    A: "#3d8bff",
-    K: "#9b72f2",
-    C: "#2753a8",
-    z: "#756f69",
-    Z: "#232120",
-  },
 };
 
 // 身体帧不含眼睛，眼睛按状态叠加，空闲时单独成组做眨眼动画。
@@ -106,18 +105,6 @@ const CAT_SLEEP = [
   ".##############.",
 ];
 
-const CRYSTAL = [
-  "....E...",
-  "...EAK..",
-  ".E.EAK..",
-  ".AKAAK.E",
-  ".AKCAKAK",
-  ".CKCCKKC",
-  ".zZZZKKz",
-  "ZZZzZZZZ",
-  ".ZZZZZZ.",
-];
-
 /** 每种状态的眼睛像素坐标 [x, y]，y 相对整帧。 */
 function eyePixels(id: "clawd" | "cat", eyes: Eyes, sleeping: boolean): [number, number][] {
   if (sleeping) {
@@ -178,10 +165,10 @@ const PETS: readonly {
   homeX: number;
   delay: number;
 }[] = [
-  // 从左到右：Clawd、猫、水晶（homeX 为相对右上角锚点的水平位移，向左为负）。
+  // 从左到右：Clawd、猫、栖息地摆件（homeX 为相对右上角锚点的水平位移，向左为负）。
   { id: "clawd", homeX: -128, delay: 0 },
   { id: "cat", homeX: -64, delay: 0.35 },
-  { id: "crystal", homeX: 0, delay: 0.7 },
+  { id: "habitat", homeX: 0, delay: 0.7 },
 ];
 
 function isWalkerId(id: PetId): id is WalkerId {
@@ -207,7 +194,8 @@ export function PixelPets({ busy, attentive, phase, sessionKey }: PixelPetsProps
   const petRefs = useRef<Partial<Record<WalkerId, HTMLButtonElement | null>>>({});
   const patrolRef = useRef<PatrolState>(createPatrolState());
   const timers = useRef(new Map<string, number>());
-  const daypart = useDaypart();
+  const habitat = useHabitatMode();
+  const lastHabitat = useRef(habitat);
 
   const later = (key: string, ms: number, run: () => void) => {
     window.clearTimeout(timers.current.get(key));
@@ -334,6 +322,13 @@ export function PixelPets({ busy, attentive, phase, sessionKey }: PixelPetsProps
     }
   }, [sessionKey]);
 
+  // 跨小时换了摆件：新摆件从地面弹出来。首次挂载不播。
+  useEffect(() => {
+    if (lastHabitat.current === habitat) return;
+    lastHabitat.current = habitat;
+    flashAttribute(stageRef.current?.querySelector(".prism-pet--habitat"), "data-swap", 600);
+  }, [habitat]);
+
   useEffect(() => {
     const pending = timers.current;
     return () => {
@@ -350,10 +345,8 @@ export function PixelPets({ busy, attentive, phase, sessionKey }: PixelPetsProps
       className="prism-pets"
       data-mood={mood}
       data-phase={phase}
-      data-daypart={daypart}
       aria-hidden="true"
     >
-      <HabitatSky daypart={daypart} />
       {PETS.map((pet) => {
         const current = emotes[pet.id];
         const eyes: Eyes = happy || current?.symbol === "♥" ? "happy" : "open";
@@ -372,6 +365,8 @@ export function PixelPets({ busy, attentive, phase, sessionKey }: PixelPetsProps
             tabIndex={-1}
             className={`prism-pet prism-pet--${pet.id}`}
             data-emote={current ? "" : undefined}
+            data-habitat-mode={pet.id === "habitat" ? habitat : undefined}
+            data-habitat-light={pet.id === "habitat" ? HABITAT_LIGHT[habitat] : undefined}
             style={
               {
                 "--pet-home-x": `${pet.homeX}px`,
@@ -381,7 +376,13 @@ export function PixelPets({ busy, attentive, phase, sessionKey }: PixelPetsProps
             onClick={() => emote(pet.id)}
           >
             <span className="prism-pet__body">
-              <PetFrames id={pet.id} mood={mood} eyes={eyes} walking={walkingLegs} />
+              <PetFrames
+                id={pet.id}
+                habitat={habitat}
+                mood={mood}
+                eyes={eyes}
+                walking={walkingLegs}
+              />
             </span>
             {current ? (
               <span key={current.key} className="prism-pet__emote">
@@ -391,7 +392,7 @@ export function PixelPets({ busy, attentive, phase, sessionKey }: PixelPetsProps
                   px={SYMBOL_PX}
                 />
               </span>
-            ) : mood === "sleep" && pet.id !== "crystal" ? (
+            ) : mood === "sleep" && pet.id !== "habitat" ? (
               <span className="prism-pet__zzz">
                 {[0, 1, 2].map((index) => (
                   <span key={index}>
@@ -409,17 +410,19 @@ export function PixelPets({ busy, attentive, phase, sessionKey }: PixelPetsProps
 
 function PetFrames({
   id,
+  habitat,
   mood,
   eyes,
   walking,
 }: {
   id: PetId;
+  habitat: HabitatMode;
   mood: Mood;
   eyes: Eyes;
   walking: boolean;
 }) {
-  if (id === "crystal") {
-    return <PixelGrid rows={CRYSTAL} palette={PALETTES.crystal} px={PX} />;
+  if (id === "habitat") {
+    return <PixelGrid rows={HABITAT_SPRITES[habitat]} palette={HABITAT_PALETTE} px={PX} />;
   }
   const palette = PALETTES[id];
   if (mood === "sleep" && !walking) {
@@ -506,68 +509,20 @@ function PixelGrid({ rows, palette, px, eyes, blink, className }: PixelGridProps
   );
 }
 
-// ---- 昼夜栖息地 ------------------------------------------------------------
+// ---- 栖息地摆件 ------------------------------------------------------------
 
-export type Daypart = "dawn" | "day" | "dusk" | "night";
+/** 每次启动换一个搭配种子；同一小时内同一次启动里摆件不变。 */
+const HABITAT_SEED = Math.floor(Math.random() * 60);
 
-/** 按本地时间分四段：清晨 5-8 点、白天 8-17 点、黄昏 17-20 点、夜里 20-5 点。 */
-export function daypartAt(hour: number): Daypart {
-  if (hour >= 5 && hour < 8) return "dawn";
-  if (hour >= 8 && hour < 17) return "day";
-  if (hour >= 17 && hour < 20) return "dusk";
-  return "night";
-}
-
-/** 十分钟看一次钟就够了，跨段时才触发重渲染。 */
-function useDaypart(): Daypart {
-  const [daypart, setDaypart] = useState(() => daypartAt(new Date().getHours()));
+/** 十分钟看一次钟就够了，跨小时才会换摆件。 */
+function useHabitatMode(): HabitatMode {
+  const [mode, setMode] = useState(() => pickHabitat(new Date(), HABITAT_SEED));
   useEffect(() => {
     const timer = window.setInterval(
-      () => setDaypart(daypartAt(new Date().getHours())),
-      DAYPART_CHECK_MS,
+      () => setMode(pickHabitat(new Date(), HABITAT_SEED)),
+      HABITAT_CHECK_MS,
     );
     return () => window.clearInterval(timer);
   }, []);
-  return daypart;
-}
-
-const SKY_PALETTE = {
-  X: "#f5e6a8",
-  s: "#cdb26a",
-  y: "#ffd166",
-  Y: "#ffb84d",
-  r: "#ff8a6b",
-  w: "#fff4c2",
-};
-const MOON = ["..XXX..", ".XXs...", "XXs....", "XX.....", "XXs....", ".XXs...", "..XXX.."];
-const SUN = ["...y...", ".y.Y.y.", "..YYY..", "yYYYYYy", "..YYY..", ".y.Y.y.", "...y..."];
-const DUSK_SUN = ["..rrr..", ".rYYYr.", "rYYYYYr", "......."];
-const STAR = [".w.", "www", ".w."];
-
-/** 宠物头顶的天色道具：白天太阳、黄昏落日和第一颗星、夜里月亮和星星。 */
-function HabitatSky({ daypart }: { daypart: Daypart }) {
-  return (
-    <span className="prism-pets__sky" data-daypart={daypart}>
-      {daypart === "night" ? (
-        <span className="prism-sky__body prism-sky__body--moon">
-          <PixelGrid rows={MOON} palette={SKY_PALETTE} px={SYMBOL_PX} />
-        </span>
-      ) : daypart === "dusk" ? (
-        <span className="prism-sky__body prism-sky__body--setting">
-          <PixelGrid rows={DUSK_SUN} palette={SKY_PALETTE} px={SYMBOL_PX} />
-        </span>
-      ) : (
-        <span className="prism-sky__body prism-sky__body--sun">
-          <PixelGrid rows={SUN} palette={SKY_PALETTE} px={SYMBOL_PX} />
-        </span>
-      )}
-      {daypart === "night" || daypart === "dusk"
-        ? (daypart === "night" ? [0, 1, 2] : [0]).map((index) => (
-            <span key={index} className={`prism-sky__star prism-sky__star--${index}`}>
-              <PixelGrid rows={STAR} palette={SKY_PALETTE} px={1.5} />
-            </span>
-          ))
-        : null}
-    </span>
-  );
+  return mode;
 }

@@ -4,6 +4,12 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test, type Page } from "@playwright/test";
 import {
+  HABITAT_LIGHT,
+  HABITAT_PALETTE,
+  HABITAT_SPRITES,
+  type HabitatMode,
+} from "../../src/features/prism/prism-habitat";
+import {
   createNamedThread,
   openNewThread,
   scrollTimelineAwayFromBottom,
@@ -233,6 +239,90 @@ test("prism one-shot motions: liftoff, queued, lens, sonar", async () => {
   }
 });
 
+test("prism habitat props contact sheet", async () => {
+  test.setTimeout(120_000);
+  const { window, close } = await launchPrism();
+  try {
+    await createNamedThread(window, "Habitat sheet");
+    const modes = Object.keys(HABITAT_SPRITES) as HabitatMode[];
+    const sheet = modes.map((mode) => ({
+      mode,
+      light: HABITAT_LIGHT[mode] ?? null,
+      svg: spriteSvg(HABITAT_SPRITES[mode]),
+    }));
+    await window.evaluate((items) => {
+      const root = document.createElement("div");
+      root.id = "habitat-sheet";
+      root.style.cssText =
+        "position:fixed;left:0;top:0;z-index:99999;display:flex;gap:6px;padding:30px 20px 10px;background:#15161d;";
+      for (const item of items) {
+        const cell = document.createElement("div");
+        cell.style.cssText = "position:relative;width:96px;height:96px;";
+        const pets = document.createElement("div");
+        pets.className = "prism-pets";
+        pets.dataset.mood = "idle";
+        pets.style.cssText = "position:absolute;top:76px;right:36px;";
+        const button = document.createElement("button");
+        button.className = "prism-pet prism-pet--habitat";
+        button.dataset.habitatMode = item.mode;
+        if (item.light) button.dataset.habitatLight = item.light;
+        button.style.cssText = "bottom:0;";
+        const body = document.createElement("span");
+        body.className = "prism-pet__body";
+        body.innerHTML = item.svg;
+        button.append(body);
+        pets.append(button);
+        cell.append(pets);
+        const label = document.createElement("div");
+        label.textContent = item.mode;
+        label.style.cssText =
+          "position:absolute;bottom:0;left:0;right:0;text-align:center;font:11px sans-serif;color:#9aa;";
+        cell.append(label);
+        root.append(cell);
+      }
+      document.body.append(root);
+    }, sheet);
+    await window.waitForTimeout(600);
+    await mkdir(OUT, { recursive: true });
+    await writeFile(
+      join(OUT, "sheet-boxes.json"),
+      JSON.stringify(
+        await window.evaluate(() =>
+          [...document.querySelectorAll("#habitat-sheet .prism-pet")].map((el) => {
+            const r = el.getBoundingClientRect();
+            const cs = getComputedStyle(el.parentElement!);
+            return [
+              Math.round(r.left),
+              Math.round(r.top),
+              Math.round(r.height),
+              cs.top,
+              cs.position,
+            ];
+          }),
+        ),
+      ),
+    );
+    await window.screenshot({
+      path: join(OUT, "30-habitat-sheet.png"),
+      clip: { x: 0, y: 60, width: 1060, height: 90 },
+    });
+  } finally {
+    await close();
+  }
+});
+
+function spriteSvg(rows: readonly string[]): string {
+  const px = 3;
+  const rects = rows.flatMap((row, y) =>
+    [...row].flatMap((char, x) =>
+      HABITAT_PALETTE[char]
+        ? [`<rect x="${x}" y="${y}" width="1.02" height="1.02" fill="${HABITAT_PALETTE[char]}"/>`]
+        : [],
+    ),
+  );
+  return `<svg style="display:block;width:${8 * px}px;height:${rows.length * px}px" viewBox="0 0 8 ${rows.length}" shape-rendering="crispEdges">${rects.join("")}</svg>`;
+}
+
 test("prism sidebar motions: glide, run done", async () => {
   test.setTimeout(180_000);
   const { window, close } = await launchPrism();
@@ -265,21 +355,8 @@ test("prism sidebar motions: glide, run done", async () => {
     await shot(window, "22-hop-dive");
     await window.waitForTimeout(250);
     await shot(window, "23-hop-pop");
-    report.daypart = await window.locator(".prism-pets").last().getAttribute("data-daypart");
     await window.waitForTimeout(900);
-    await shot(window, "24-sky");
-    report.skyBox = await window.evaluate(() => {
-      const box = (selector: string) => {
-        const rect = document.querySelector(selector)?.getBoundingClientRect();
-        return rect ? [Math.round(rect.left), Math.round(rect.top), Math.round(rect.width)] : null;
-      };
-      return {
-        sky: box(".prism-sky__body"),
-        clawd: box(".prism-pet--clawd"),
-        pets: box(".prism-pets"),
-        emote: box(".prism-pet__emote"),
-      };
-    });
+    await shot(window, "24-settled");
 
     const doneSeen = window.evaluate(async () => {
       const end = performance.now() + 30_000;
