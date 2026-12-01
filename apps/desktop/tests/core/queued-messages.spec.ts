@@ -550,3 +550,112 @@ test("keeps a queued message with a huge unbroken token wrapped and the composer
     await harness.close();
   }
 });
+
+/** Starts a thread whose reply never ends, so queued messages belong to a really running pi turn. */
+async function launchOpenReplyThread(workspaceName: string) {
+  const userDataDir = await makeUserDataDir();
+  const agentDir = join(userDataDir, "agent");
+  const workspacePath = await makeWorkspace(workspaceName);
+  const called = join(userDataDir, "model-called");
+  await seedAgentDir(agentDir, { withOpenAiAuth: false, withDefaultModel: false });
+  await writeFile(
+    join(agentDir, "settings.json"),
+    JSON.stringify({
+      defaultProvider: OPEN_REPLY_PROVIDER,
+      defaultModel: "open",
+      enabledModels: [`${OPEN_REPLY_PROVIDER}/open`],
+      packages: [],
+      cacheWarming: "off",
+      compaction: { enabled: false },
+    }),
+  );
+  await writeProjectExtension(workspacePath, "open-reply.ts", openReplyProvider(called));
+  const harness = await launchDesktop(userDataDir, {
+    agentDir,
+    initialWorkspaces: [workspacePath],
+    scrubProviderEnv: true,
+    testMode: "background",
+  });
+  const window = await harness.firstWindow();
+  await waitForWorkspaceByPath(window, workspacePath);
+  await window
+    .getByRole("complementary")
+    .getByRole("button", { name: "New thread", exact: true })
+    .click();
+  await window.getByLabel("New thread prompt", { exact: true }).fill("Start a long reply");
+  await window.getByRole("button", { name: "Start thread", exact: true }).click();
+  await expect.poll(() => existsSync(called)).toBe(true);
+  // Enter only queues once the composer knows the reply is running.
+  await expect(window.getByRole("button", { name: "Stop run", exact: true })).toBeVisible();
+  return { harness, window };
+}
+
+/** Queues follow-ups the way a person does: typed into the composer while the reply runs. */
+async function queueFollowUps(
+  window: Parameters<typeof getDesktopState>[0],
+  texts: readonly string[],
+): Promise<void> {
+  const composer = window.getByTestId("composer");
+  for (const text of texts) {
+    await composer.fill(text);
+    await composer.press("Enter");
+    await expect(
+      window.getByTestId("queued-composer-message").filter({ hasText: text }),
+    ).toHaveCount(1);
+  }
+  await expect(composer).toHaveValue("");
+}
+
+test("Cmd+Enter on an empty composer steers the next queued message instead of stopping", async () => {
+  test.setTimeout(60_000);
+  const { harness, window } = await launchOpenReplyThread("queued-cmd-enter-steer");
+  try {
+    const first = "Send this queued message now";
+    const second = "Keep this one queued";
+    await queueFollowUps(window, [first, second]);
+
+    const composer = window.getByTestId("composer");
+    await composer.press(desktopShortcut("Enter"));
+
+    await expect(
+      window.getByTestId("queued-composer-message").filter({ hasText: first }),
+    ).toHaveCount(0);
+    await expect(window.getByTestId("transcript")).toContainText(first);
+    await expect(
+      window.getByTestId("queued-composer-message").filter({ hasText: second }),
+    ).toHaveCount(1);
+    await expect(window.getByRole("button", { name: "Stop run", exact: true })).toBeVisible();
+    const context = await selectedSessionContext(window);
+    const state = await getDesktopState(window);
+    expect(
+      state.workspaces
+        .find((workspace) => workspace.id === context.sessionRef.workspaceId)
+        ?.sessions.find((session) => session.id === context.sessionRef.sessionId)?.status,
+    ).toBe("running");
+  } finally {
+    await harness.close();
+  }
+});
+
+test("stopping a run hands its queued messages back to the composer", async () => {
+  test.setTimeout(60_000);
+  const { harness, window } = await launchOpenReplyThread("queued-stop-restore");
+  try {
+    const first = "First queued message";
+    const second = "Second queued message";
+    await queueFollowUps(window, [first, second]);
+
+    // Plain Enter on an empty composer still stops the run.
+    const composer = window.getByTestId("composer");
+    await composer.press("Enter");
+
+    await expect(window.getByRole("button", { name: "Stop run", exact: true })).toHaveCount(0);
+    await expect(window.getByTestId("queued-composer-messages")).toHaveCount(0);
+    await expect(composer).toHaveValue(`${first}\n\n${second}`);
+    await expect
+      .poll(async () => (await getDesktopState(window)).composerDraft)
+      .toBe(`${first}\n\n${second}`);
+  } finally {
+    await harness.close();
+  }
+});

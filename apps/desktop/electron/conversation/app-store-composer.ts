@@ -713,12 +713,21 @@ async function cancelCurrentRun(
     return store.emit();
   }
 
+  // The driver drops the queue on abort (those messages can no longer reach this turn), so
+  // read it first and hand it back to the composer instead of losing what the user typed.
+  const queuedMessages = store.getQueuedComposerMessages(sessionRef);
+  const editState = store.getQueuedComposerEditState(sessionRef);
   try {
     await store.driver.cancelCurrentRun(sessionRef);
     // The queued message-end event owns this clear, so a delayed host event queue
     // can still associate the partial live row with its persisted Pi entry.
     store.conversationState.sessionErrorsBySession.delete(sessionKey(sessionRef));
     store.clearConversationError();
+    if (queuedMessages.length > 0) {
+      await restoreQueuedMessagesToComposer(store, sessionRef, queuedMessages, editState);
+      store.schedulePersistUiState();
+      return store.refreshState({ markSelectedSessionViewed: false });
+    }
     store.schedulePersistUiState();
     return store.emit();
   } catch (error) {
@@ -727,6 +736,53 @@ async function cancelCurrentRun(
 }
 
 /* ── Internal helpers ───────────────────────────────────── */
+
+/**
+ * Put messages that were queued against an aborted run back into the composer, oldest first and
+ * the user's own draft last, like pi's TUI does on abort.
+ */
+async function restoreQueuedMessagesToComposer(
+  store: ComposerStore,
+  sessionRef: SessionRef,
+  queuedMessages: readonly QueuedComposerMessage[],
+  editState: QueuedComposerEditState | undefined,
+): Promise<void> {
+  const key = sessionKey(sessionRef);
+  const composer = {
+    text: store.conversationState.composerDraftsBySession.get(key) ?? "",
+    attachments: store.conversationState.composerAttachmentsBySession.get(key) ?? [],
+  };
+  // While a queued message is being edited, the composer holds its edited copy and the edit
+  // state holds the draft the user had before starting the edit.
+  const editing = editState && queuedMessages.some((message) => message.id === editState.messageId);
+  const parts = [
+    ...queuedMessages.map((message) =>
+      editing && message.id === editState.messageId ? composer : message,
+    ),
+    editing
+      ? { text: editState.restoreDraft, attachments: editState.restoreAttachments }
+      : composer,
+  ];
+  const text = parts
+    .map((part) => part.text.trim())
+    .filter(Boolean)
+    .join("\n\n");
+  const attachments = cloneComposerAttachments(parts.flatMap((part) => part.attachments));
+
+  // A steer was shown in the timeline as soon as it was queued; it never reached pi now.
+  for (const message of queuedMessages) {
+    if (message.mode === "steer") removeOptimisticQueuedUserMessage(store, sessionRef, message.id);
+  }
+  store.setQueuedComposerEditState(sessionRef, undefined);
+  store.setComposerDraftForSession(sessionRef, text, "queued-message-edit");
+  if (attachments.length > 0) {
+    store.conversationState.composerAttachmentsBySession.set(key, attachments);
+  } else {
+    store.conversationState.composerAttachmentsBySession.delete(key);
+  }
+  store.publishComposerAttachments(sessionRef, attachments);
+  await store.persistComposerAttachments(key, attachments);
+}
 
 async function deliverBackgroundInstruction(
   store: ComposerStore,

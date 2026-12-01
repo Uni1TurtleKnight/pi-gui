@@ -87,6 +87,9 @@ export function useSessionComposer(params: UseSessionComposerParams) {
 
   const stopCurrentRun = () => {
     if (!api || selectedSession?.status !== "running") return;
+    // Stopping hands queued messages back to the composer, merged with the draft; the host
+    // must see the latest typed draft before it merges.
+    flushComposerDraft();
     void updateSnapshot(setSnapshot, () => api.cancelCurrentRun()).catch((error: unknown) => {
       console.error("[renderer] cancelCurrentRun failed", error);
     });
@@ -102,6 +105,18 @@ export function useSessionComposer(params: UseSessionComposerParams) {
       composerAttachments.length > 0 ||
       annotations.list.length > 0;
     if (selectedSession.status === "running" && !hasComposerInput) {
+      // Cmd+Enter with nothing typed means "send now": steer the next queued message into
+      // the running turn instead of stopping it.
+      const nextQueued =
+        options.deliverAs === "steer"
+          ? snapshot?.queuedComposerMessages.find(
+              (message) => message.id !== snapshot.editingQueuedMessageId,
+            )
+          : undefined;
+      if (nextQueued) {
+        handleSteerQueuedMessage(nextQueued.id);
+        return;
+      }
       stopCurrentRun();
       return;
     }
