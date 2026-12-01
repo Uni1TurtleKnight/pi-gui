@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { PiDesktopApi } from "../../../contracts/ipc";
 import {
   addUsageCounts,
@@ -12,18 +12,21 @@ import { formatCompactTokens } from "./use-prism";
 type Tab = "overview" | "models";
 type Range = "all" | "30d" | "7d";
 
+// 取自 Prism 光谱，用量最多的模型落在主题的紫、蓝、青上，其余颜色依次降低存在感。
 const MODEL_COLORS = [
+  "#8b7bff",
+  "#4f8cff",
   "#3cc7f5",
-  "#f28b30",
-  "#4f7cff",
-  "#ff4f8b",
+  "#c084fc",
+  "#ff6fae",
   "#2fd39b",
-  "#a78bfa",
-  "#f5c542",
-  "#9aa4b8",
+  "#ffb057",
+  "#8e97ad",
 ];
 const MAX_BARS = 14;
 const CHART_HEIGHT = 168;
+const CHART_TOP = 8;
+const FALLBACK_CHART_WIDTH = 640;
 
 interface UsageDashboardProps {
   readonly api: PiDesktopApi | undefined;
@@ -230,13 +233,15 @@ function UsageChart({
   readonly hover: number | null;
   readonly onHover: (index: number | null) => void;
 }) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const width = useElementWidth(containerRef) ?? FALLBACK_CHART_WIDTH;
   const max = niceMax(Math.max(1, ...view.buckets.map((bucket) => bucket.total)));
-  const width = 640;
   const left = 46;
   const plotWidth = width - left - 8;
   const slot = plotWidth / view.buckets.length;
-  const barWidth = Math.min(64, slot * 0.92);
-  const y = (value: number) => 8 + CHART_HEIGHT - (value / max) * CHART_HEIGHT;
+  const barWidth = Math.max(8, Math.min(34, slot * 0.46));
+  const radius = Math.min(6, barWidth / 3);
+  const y = (value: number) => CHART_TOP + CHART_HEIGHT - (value / max) * CHART_HEIGHT;
   const points = view.buckets.map((bucket, index) => ({
     x: left + slot * index + slot / 2,
     y: y(bucket.total),
@@ -248,14 +253,34 @@ function UsageChart({
   const focus = hover ?? peak;
   const order = view.legend.map((row) => row.key).reverse();
   const focusBucket = view.buckets[focus];
+  const baseline = y(0);
   return (
-    <div className="prism-usage__chart">
-      <svg viewBox={`0 0 ${width} ${CHART_HEIGHT + 34}`} preserveAspectRatio="none">
+    <div className="prism-usage__chart" ref={containerRef}>
+      <svg width={width} height={CHART_HEIGHT + 34} viewBox={`0 0 ${width} ${CHART_HEIGHT + 34}`}>
         <defs>
           <linearGradient id="prism-line" x1="0" x2="1">
-            <stop offset="0" stopColor="#7dd3fc" />
-            <stop offset="1" stopColor="#60a5fa" />
+            <stop offset="0" stopColor="#a970ff" />
+            <stop offset="1" stopColor="#5b9dff" />
           </linearGradient>
+          {MODEL_COLORS.map((color) => (
+            <linearGradient key={color} id={gradientId(color)} x1="0" x2="0" y1="0" y2="1">
+              <stop offset="0" stopColor={color} stopOpacity="0.95" />
+              <stop offset="1" stopColor={color} stopOpacity="0.5" />
+            </linearGradient>
+          ))}
+          {view.buckets.map((bucket, index) =>
+            bucket.total > 0 ? (
+              <clipPath key={index} id={`prism-bar-clip-${index}`}>
+                <rect
+                  x={left + slot * index + (slot - barWidth) / 2}
+                  y={y(bucket.total)}
+                  width={barWidth}
+                  height={baseline - y(bucket.total) + radius}
+                  rx={radius}
+                />
+              </clipPath>
+            ) : null,
+          )}
         </defs>
         {[0, 0.25, 0.5, 0.75, 1].map((ratio) => (
           <g key={ratio}>
@@ -288,32 +313,50 @@ function UsageChart({
               onMouseLeave={() => onHover(null)}
             >
               <rect
-                x={left + slot * index}
-                y={0}
-                width={slot}
-                height={CHART_HEIGHT + 8}
-                fill="transparent"
+                className="prism-usage__column"
+                data-active={hover === index ? "" : undefined}
+                x={left + slot * index + 2}
+                y={CHART_TOP}
+                width={Math.max(0, slot - 4)}
+                height={CHART_HEIGHT}
+                rx={8}
               />
-              {order.map((key) => {
-                const counts = bucket.models.get(key);
-                if (!counts) return null;
-                const value = totalUsageTokens(counts);
-                const top = y(cursor + value);
-                const h = y(cursor) - top;
-                cursor += value;
-                return (
-                  <rect
-                    key={key}
-                    x={x}
-                    y={top}
-                    width={barWidth}
-                    height={Math.max(h, 0.5)}
-                    fill={view.colorByKey.get(key)}
-                  />
-                );
-              })}
+              {bucket.total > 0 ? (
+                <g clipPath={`url(#prism-bar-clip-${index})`}>
+                  {order.map((key) => {
+                    const counts = bucket.models.get(key);
+                    if (!counts) return null;
+                    const value = totalUsageTokens(counts);
+                    const top = y(cursor + value);
+                    const h = y(cursor) - top;
+                    cursor += value;
+                    // 段与段之间留一条细缝，堆叠层次更清楚，也不会变成一整块色砖。
+                    const gap = h > 3 && cursor < bucket.total ? 1.5 : 0;
+                    return (
+                      <rect
+                        key={key}
+                        x={x}
+                        y={top + gap}
+                        width={barWidth}
+                        height={Math.max(h - gap, 0.5)}
+                        fill={`url(#${gradientId(view.colorByKey.get(key) ?? "")})`}
+                      />
+                    );
+                  })}
+                </g>
+              ) : (
+                <rect
+                  className="prism-usage__empty"
+                  x={x}
+                  y={baseline - 2}
+                  width={barWidth}
+                  height={2}
+                  rx={1}
+                />
+              )}
               <text
                 className="prism-usage__axis prism-usage__axis--x"
+                data-active={focus === index ? "" : undefined}
                 x={left + slot * index + slot / 2}
                 y={CHART_HEIGHT + 28}
                 textAnchor="middle"
@@ -325,7 +368,7 @@ function UsageChart({
         })}
         <path className="prism-usage__line" d={smoothPath(points)} stroke="url(#prism-line)" />
         {points[focus] ? (
-          <circle className="prism-usage__peak" cx={points[focus]!.x} cy={points[focus]!.y} r={5} />
+          <circle className="prism-usage__peak" cx={points[focus]!.x} cy={points[focus]!.y} r={4} />
         ) : null}
       </svg>
       {focusBucket && focusBucket.total > 0 ? (
@@ -335,6 +378,25 @@ function UsageChart({
       ) : null}
     </div>
   );
+}
+
+/** 用真实像素宽度绘图，避免 SVG 横向拉伸把文字和圆角压变形。 */
+function useElementWidth(ref: { readonly current: HTMLElement | null }): number | undefined {
+  const [width, setWidth] = useState<number>();
+  useLayoutEffect(() => {
+    const element = ref.current;
+    if (!element) return undefined;
+    const update = () => setWidth(Math.round(element.getBoundingClientRect().width) || undefined);
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [ref]);
+  return width;
+}
+
+function gradientId(color: string): string {
+  return `prism-usage-fill-${Math.max(0, MODEL_COLORS.indexOf(color))}`;
 }
 
 function Overview({

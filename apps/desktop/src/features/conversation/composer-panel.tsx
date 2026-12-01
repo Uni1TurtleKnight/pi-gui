@@ -227,6 +227,7 @@ export function ComposerPanel({
                     emptyModelTitle={modelOnboarding.emptyModelTitle}
                     onSetModel={onSetModel}
                     onSetThinking={onSetThinking}
+                    onAfterSelect={() => composerRef.current?.focus()}
                   />
                   <ExtensionFlagsBadge values={extensionFlags} />
                   <ContextMeter usage={usage} />
