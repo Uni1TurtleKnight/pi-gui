@@ -5,6 +5,7 @@ import App from "./app/App";
 import { RendererErrorBoundary } from "./app/desktop-recovery";
 import { WindowFrame } from "./app/window-titlebar";
 import { I18nProvider } from "./i18n";
+import { installPrismMotion } from "./features/prism/prism-motion";
 import { applyLastTheme } from "./ui/active-theme";
 import "./dev-reload-hook";
 import "./styles.css";
@@ -34,6 +35,8 @@ window.addEventListener(
 );
 
 applyLastTheme();
+// 弹簧缓动变量和菜单展开原点：只是几条根变量和两个被动监听，非 Prism 主题下不生效。
+installPrismMotion();
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>

@@ -25,6 +25,7 @@ import { sameRowContent, type TimelineRow } from "./timeline-layout";
 import type { OpenTurnChange } from "./turn-changes-card";
 import type { WorkspaceFileLine } from "./workspace-file-line";
 import { ArrowDownIcon, SparkIcon } from "../../ui/icons";
+import { pulseSonar } from "../prism/prism-motion";
 
 interface ThreadSearchModel {
   readonly isOpen: boolean;
@@ -207,7 +208,10 @@ export function ConversationTimeline({
               data-testid="timeline-scroll-to-bottom"
               title="回到底部"
               type="button"
-              onClick={viewport.scrollToBottom}
+              onClick={() => {
+                viewport.scrollToBottom();
+                pulseLatestRowAfterScroll(surfaceRef.current);
+              }}
             >
               <ArrowDownIcon />
             </button>
@@ -217,6 +221,14 @@ export function ConversationTimeline({
       </div>
     </ExtensionToolLabelsContext.Provider>
   );
+}
+
+/** 回到底部后，等滚动落定再给最后一条消息一圈声呐光。 */
+function pulseLatestRowAfterScroll(surface: HTMLElement | null): void {
+  window.setTimeout(() => {
+    const messages = surface?.querySelectorAll(".timeline__virtual-row .timeline-item");
+    pulseSonar(messages?.[messages.length - 1]?.closest(".timeline__virtual-row"));
+  }, 280);
 }
 
 function TranscriptSkeleton() {

@@ -22,6 +22,7 @@ import {
 } from "../timeline-layout";
 
 import { groupCompletedTools } from "../tool-call-groups";
+import { pulseSonar } from "../../prism/prism-motion";
 
 type ScrollState =
   TimelinePosition | { readonly kind: "restoring"; readonly destination: TimelinePosition };
@@ -451,6 +452,8 @@ export function useTimelineViewport({
       model.current.pendingNavigation = true;
       model.current.userIntent = 0;
       schedule();
+      // Prism 主题下给目标行一圈声呐光，跳转后一眼找到落点。
+      pulseSonar(element.closest(".timeline__virtual-row"));
     },
     [paneRef, schedule],
   );

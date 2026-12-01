@@ -1,7 +1,8 @@
-import { useId } from "react";
+import { useEffect, useId, useLayoutEffect, useRef } from "react";
 import type { SessionStatus } from "../../../contracts/desktop-state";
 import { PixelPets } from "./pixel-pets";
 import { usePrismAuraPhase } from "./prism-aura";
+import { playComposerLiftoff, playSpring } from "./prism-motion";
 import { usePrismActive } from "./use-prism";
 
 interface PrismComposerFxProps {
@@ -30,10 +31,28 @@ export function PrismComposerFx({ status, sessionKey, attentive }: PrismComposer
 function PrismComposerFxLayers({ status, sessionKey, attentive }: PrismComposerFxProps) {
   const phase = usePrismAuraPhase(status, sessionKey);
   const gradientId = `prism-rim-${useId().replace(/:/g, "")}`;
+  const glowRef = useRef<HTMLSpanElement>(null);
   const busy = status === "running";
+
+  // 会话页输入框挂载时，如果刚从新建页发出，就从原来的位置弹下来。
+  useLayoutEffect(() => {
+    if (sessionKey) playComposerLiftoff(glowRef.current?.parentElement ?? null);
+    // 只在挂载时消费一次起飞点，之后切换会话不再播。
+  }, []);
+
+  // 发出消息、开始生成时，输入框被"推"一下再弹回。
+  useEffect(() => {
+    if (phase !== "start") return;
+    playSpring(
+      glowRef.current?.parentElement,
+      [{ transform: "translateY(3px) scale(0.99)" }, { transform: "none" }],
+      "bouncy",
+    );
+  }, [phase]);
+
   return (
     <>
-      <span className="prism-glow" data-phase={phase} aria-hidden="true" />
+      <span ref={glowRef} className="prism-glow" data-phase={phase} aria-hidden="true" />
       {/*
        * 用 SVG 描边而不是 conic-gradient：后者按角度分布，宽扁的输入框左右短边只占几度，
        * 彩带转过去时整段边框会断光。pathLength 归一化后彗星沿周长匀速走，四条边都能照到。

@@ -1,0 +1,177 @@
+/* =============================================================================
+ * Prism 一次性动效：发送起飞、声呐脉冲、菜单展开、排队消息入场。
+ * 全部只动 opacity / translate / scale，由合成器播放；缓动取自 prism-motion.ts
+ * 写到根元素上的弹簧曲线（--prism-spring-*），没装上时回退到普通贝塞尔。
+ * ========================================================================== */
+
+/* ---- 发送起飞 ------------------------------------------------------------ */
+
+/* 刚发出的消息从输入框方向升起。 */
+:root[data-theme-preset="prism"] .timeline-item--user[data-prism-liftoff] .timeline-item__bubble {
+  animation: prism-liftoff-bubble var(--prism-spring-gentle-ms, 480ms)
+    var(--prism-spring-gentle, cubic-bezier(0.18, 1, 0.32, 1)) both;
+}
+
+/* 新建页输入框原位置留下的一圈彩虹光环，由 prism-motion.ts 临时挂到 body 上。 */
+.prism-liftoff-ring {
+  position: fixed;
+  z-index: 9999;
+  width: 280px;
+  height: 280px;
+  margin: -140px 0 0 -140px;
+  border-radius: 50%;
+  pointer-events: none;
+  background: conic-gradient(from 180deg, #5b7cff, #a970ff, #ff4f6d, #ff8a3d, #3cc7f5, #5b7cff);
+  -webkit-mask: radial-gradient(closest-side, transparent 72%, #000 80%, transparent 92%);
+  mask: radial-gradient(closest-side, transparent 72%, #000 80%, transparent 92%);
+  filter: blur(1px);
+  animation: prism-liftoff-ring 540ms cubic-bezier(0.2, 0.8, 0.2, 1) forwards;
+}
+
+/* ---- 声呐脉冲 ------------------------------------------------------------ */
+
+:root[data-theme-preset="prism"] .timeline__virtual-row[data-prism-sonar]::after {
+  content: "";
+  position: absolute;
+  inset: -4px -10px;
+  border-radius: 16px;
+  pointer-events: none;
+  box-shadow:
+    0 0 0 1.5px rgba(143, 162, 255, 0.75),
+    0 0 26px -4px rgba(169, 112, 255, 0.6);
+  animation: prism-sonar 760ms ease-out both;
+}
+
+:root[data-theme-preset="prism"]:not(.dark) .timeline__virtual-row[data-prism-sonar]::after {
+  box-shadow:
+    0 0 0 1.5px rgba(79, 110, 255, 0.6),
+    0 4px 22px -4px rgba(124, 58, 237, 0.35);
+}
+
+/* ---- 菜单从触发点展开 ---------------------------------------------------- */
+
+/* 默认原点按弹出方向给；有新近点击时 prism-motion.ts 会改成点击位置。 */
+:root[data-theme-preset="prism"]
+  :is(
+    .workspace-menu,
+    .model-selector__dropdown,
+    .open-in-editor__menu,
+    .slash-menu,
+    .mention-menu,
+    .annotation-chip__popover,
+    .command-palette,
+    .thread-switcher__panel
+  ) {
+  animation: prism-lens-in var(--prism-spring-snappy-ms, 220ms)
+    var(--prism-spring-snappy, cubic-bezier(0.2, 0.9, 0.3, 1)) both;
+}
+
+:root[data-theme-preset="prism"]
+  :is(.slash-menu, .mention-menu, .annotation-chip__popover, .model-selector__dropdown) {
+  transform-origin: 50% 100%;
+}
+
+:root[data-theme-preset="prism"] :is(.workspace-menu, .open-in-editor__menu) {
+  transform-origin: 100% 0;
+}
+
+:root[data-theme-preset="prism"] :is(.model-selector__dropdown--below, .command-palette) {
+  transform-origin: 50% 0;
+}
+
+/* ---- 排队消息挤压回弹 ---------------------------------------------------- */
+
+:root[data-theme-preset="prism"] .queued-composer-message {
+  transform-origin: 50% 100%;
+  animation: prism-queued-in var(--prism-spring-bouncy-ms, 520ms)
+    var(--prism-spring-bouncy, cubic-bezier(0.3, 1.4, 0.5, 1)) both;
+}
+
+/* ---- 关键帧 -------------------------------------------------------------- */
+
+@keyframes prism-liftoff-bubble {
+  from {
+    opacity: 0;
+    translate: 0 18px;
+    scale: 0.985;
+  }
+  to {
+    opacity: 1;
+    translate: 0 0;
+    scale: 1;
+  }
+}
+
+@keyframes prism-liftoff-ring {
+  from {
+    opacity: 0.95;
+    scale: 0.35;
+  }
+  to {
+    opacity: 0;
+    scale: 1.5;
+  }
+}
+
+@keyframes prism-sonar {
+  0% {
+    opacity: 0;
+    scale: 0.992;
+  }
+  24% {
+    opacity: 1;
+    scale: 1;
+  }
+  100% {
+    opacity: 0;
+    scale: 1.012;
+  }
+}
+
+@keyframes prism-lens-in {
+  from {
+    opacity: 0;
+    scale: 0.95;
+  }
+  to {
+    opacity: 1;
+    scale: 1;
+  }
+}
+
+@keyframes prism-queued-in {
+  from {
+    opacity: 0;
+    translate: 0 12px;
+    scale: 0.96 0.88;
+  }
+  to {
+    opacity: 1;
+    translate: 0 0;
+    scale: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root[data-theme-preset="prism"] .timeline-item--user[data-prism-liftoff] .timeline-item__bubble,
+  :root[data-theme-preset="prism"] .timeline__virtual-row[data-prism-sonar]::after,
+  :root[data-theme-preset="prism"]
+    :is(
+      .workspace-menu,
+      .model-selector__dropdown,
+      .open-in-editor__menu,
+      .slash-menu,
+      .mention-menu,
+      .annotation-chip__popover,
+      .command-palette,
+      .thread-switcher__panel
+    ),
+  :root[data-theme-preset="prism"] .queued-composer-message,
+  .prism-liftoff-ring {
+    animation: none !important;
+  }
+
+  .prism-liftoff-ring {
+    display: none;
+  }
+}

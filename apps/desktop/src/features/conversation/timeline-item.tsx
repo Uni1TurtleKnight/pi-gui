@@ -1,4 +1,4 @@
-import { useMemo, useRef } from "react";
+import { useMemo, useRef, useState } from "react";
 import type {
   SessionTranscriptCustomMessage,
   SessionTranscriptMessage,
@@ -28,6 +28,7 @@ import { SentAnnotations } from "./annotations/sent-annotations";
 import { ExtensionCardItem, type RunExtensionAction } from "./extension-card";
 import { ImageAttachmentThumb } from "./image-attachment-thumb";
 import { MessageMarkdown } from "./message-markdown";
+import { isFreshlySent } from "../prism/prism-motion";
 import { stringifyToolValue, toolOutputImages } from "./tool-output-images";
 import { TurnChangesCard, type OpenTurnChange } from "./turn-changes-card";
 import type { WorkspaceFileLine } from "./workspace-file-line";
@@ -181,6 +182,8 @@ function TimelineMessage({
   readonly onOpenAnnotation?: OpenAnnotation;
 }) {
   const articleRef = useRef<HTMLElement | null>(null);
+  // 挂载时判断一次：刚发出的消息从输入框方向升起，历史消息和滚动复现的行不动。
+  const [liftoff] = useState(() => item.role === "user" && isFreshlySent(item.createdAt));
   const crossProject = useMemo(
     () => (item.role === "user" ? parseCrossProjectMessage(item.text) : null),
     [item.role, item.text],
@@ -202,7 +205,11 @@ function TimelineMessage({
   if (item.role === "user") {
     const body = annotated ? annotated.body : (crossProject?.body ?? item.text);
     return (
-      <article className="timeline-item timeline-item--user" ref={articleRef}>
+      <article
+        className="timeline-item timeline-item--user"
+        data-prism-liftoff={liftoff ? "" : undefined}
+        ref={articleRef}
+      >
         <div className="timeline-item__user-stack">
           {scheduledOrigin ? (
             <div className="timeline-item__scheduled-origin" data-testid="sent-by-scheduled-task">
