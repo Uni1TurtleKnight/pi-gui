@@ -169,3 +169,10 @@ export const HABITAT_SPRITES: Readonly<Record<HabitatMode, readonly string[]>> =
     ".zzzzzz.",
   ],
 };
+
+/** 点击摆件：换成当前时段摆件池里的下一个，方便想看看其他摆件时手动切换。 */
+export function nextHabitat(now: Date, current: HabitatMode): HabitatMode {
+  const pool = POOLS[habitatPoolAt(now.getHours())];
+  const index = pool.indexOf(current);
+  return pool[(index + 1) % pool.length]!;
+}

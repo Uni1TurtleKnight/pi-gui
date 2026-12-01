@@ -2,6 +2,7 @@ import { useEffect, useId, useLayoutEffect, useRef } from "react";
 import type { SessionStatus } from "../../../contracts/desktop-state";
 import { PixelPets } from "./pixel-pets";
 import { usePrismAuraPhase } from "./prism-aura";
+import { COMET_LAYERS } from "./prism-comet";
 import { playComposerLiftoff, playSpring } from "./prism-motion";
 import { usePrismActive } from "./use-prism";
 
@@ -11,28 +12,6 @@ interface PrismComposerFxProps {
   readonly sessionKey: string;
   readonly attentive: boolean;
 }
-
-// 彗星由一叠等终点的虚线叠成：越短的层越靠近亮头，叠加后透明度从尾到头连续上升。
-// 每层的透明度按"累计不透明度 = 0.9 * (k/N)^1.8"反推，所以尾尖几乎看不见，没有可见的亮度台阶。
-const COMET_LAYER_COUNT = 10;
-const COMET_LONGEST = 40;
-const COMET_SHORTEST = 4;
-const COMET_PEAK = 0.9;
-const COMET_EASE = 1.8;
-
-const COMET_LAYERS = (() => {
-  const layers: { len: number; opacity: number }[] = [];
-  let covered = 0;
-  for (let index = 0; index < COMET_LAYER_COUNT; index += 1) {
-    const target = COMET_PEAK * Math.pow((index + 1) / COMET_LAYER_COUNT, COMET_EASE);
-    const opacity = 1 - (1 - target) / (1 - covered);
-    covered = target;
-    const len =
-      COMET_LONGEST - ((COMET_LONGEST - COMET_SHORTEST) * index) / (COMET_LAYER_COUNT - 1);
-    layers.push({ len: Number(len.toFixed(2)), opacity: Number(opacity.toFixed(3)) });
-  }
-  return layers;
-})();
 
 /**
  * 输入框的流光边框、底部辉光和像素宠物。作为 composer__surface 的子层绘制，
@@ -87,13 +66,13 @@ function PrismComposerFxLayers({ status, sessionKey, attentive }: PrismComposerF
         <rect className="prism-border__base" pathLength={100} stroke={`url(#${gradientId})`} />
         {COMET_LAYERS.map((layer) => (
           <rect
-            key={layer.len}
+            key={layer.tail}
             className="prism-border__comet"
             pathLength={100}
             stroke={`url(#${gradientId})`}
             strokeOpacity={layer.opacity}
-            strokeDasharray={`${layer.len} ${100 - layer.len}`}
-            style={{ ["--comet-len" as string]: layer.len }}
+            strokeDasharray={`${layer.tail + layer.head} ${100 - layer.tail - layer.head}`}
+            style={{ ["--comet-tail" as string]: layer.tail }}
           />
         ))}
       </svg>

@@ -481,6 +481,58 @@ test("prism motion visual walkthrough", async () => {
     await shot(window, "04-complete");
     await window.waitForTimeout(2000);
     await shot(window, "05-settled");
+    // 边框彗星：把动画停在 8 个相位上逐帧截图，供外部脚本沿整圈周长检查亮度台阶。
+    const composerBox = await window.locator(".composer__surface").last().boundingBox();
+    // 彗星必须真的在走：两次读到的 dashoffset 不能相同（关键帧两端单位不一致时会静止）。
+    const cometOffsets = await window.evaluate(async () => {
+      const rect = document.querySelectorAll(".prism-border__comet")[5] as SVGRectElement;
+      const first = getComputedStyle(rect).strokeDashoffset;
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      return [first, getComputedStyle(rect).strokeDashoffset];
+    });
+    expect(cometOffsets[0]).not.toBe(cometOffsets[1]);
+    const cometPeriodMs = 9000;
+    for (let step = 0; step < 8; step += 1) {
+      await window.evaluate(
+        ({ at }) => {
+          for (const animation of document.getAnimations()) {
+            if ((animation as CSSAnimation).animationName === "prism-comet") {
+              animation.pause();
+              animation.currentTime = at;
+            }
+          }
+        },
+        { at: (cometPeriodMs / 8) * step },
+      );
+      await window.waitForTimeout(80);
+      await window.screenshot({
+        path: join(OUT, `border-${step}.png`),
+        clip: {
+          x: composerBox!.x - 8,
+          y: composerBox!.y - 8,
+          width: composerBox!.width + 16,
+          height: composerBox!.height + 16,
+        },
+      });
+    }
+    await window.evaluate(() => {
+      for (const animation of document.getAnimations()) {
+        if ((animation as CSSAnimation).animationName === "prism-comet") animation.play();
+      }
+    });
+    const habitatBefore = await window
+      .locator(".prism-pet--habitat")
+      .last()
+      .getAttribute("data-habitat-mode");
+    await window.locator(".prism-pet--habitat").last().click();
+    const habitatAfter = await window
+      .locator(".prism-pet--habitat")
+      .last()
+      .getAttribute("data-habitat-mode");
+    await writeFile(
+      join(OUT, "habitat-click.json"),
+      JSON.stringify({ habitatBefore, habitatAfter, composerBox }),
+    );
     // 停稳后常驻的动画清单：用来确认一次性动效都已收尾，没有遗留的循环。
     const idleAnimations = await window.evaluate(() =>
       document

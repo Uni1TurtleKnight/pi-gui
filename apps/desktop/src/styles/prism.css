@@ -64,7 +64,7 @@
 
 /*
  * 流光边框：常亮的淡彩底圈 + 沿周长匀速游走的彗星。
- * 彗星是一叠终点对齐的虚线，叠加出连续渐隐的尾巴；pathLength=100，长度和位移都按周长百分比计。
+ * 彗星是一叠嵌套的虚线，叠加出两头都平滑渐隐的亮斑；pathLength=100，长度和位移都按周长百分比计。
  */
 svg.prism-border {
   position: absolute;
@@ -367,7 +367,7 @@ svg.prism-border {
  * 只有发光的摆件（data-habitat-light）带呼吸的柔光和地面反光；暖色偏琥珀，棱镜类偏蓝紫。
  */
 .prism-pet--habitat {
-  cursor: default;
+  cursor: pointer;
 }
 
 .prism-pet--habitat .prism-pet__body {
@@ -1065,11 +1065,12 @@ svg.prism-border {
 }
 
 @keyframes prism-comet {
+  /* 两端都写成带单位的长度：一端是纯数字、一端是 calc() 时浏览器不插值，动画会只在中点跳一下。 */
   from {
-    stroke-dashoffset: var(--comet-len);
+    stroke-dashoffset: calc(var(--comet-tail) * 1px);
   }
   to {
-    stroke-dashoffset: calc(var(--comet-len) - 100);
+    stroke-dashoffset: calc((var(--comet-tail) - 100) * 1px);
   }
 }
 

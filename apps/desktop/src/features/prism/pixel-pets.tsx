@@ -12,6 +12,7 @@ import {
   HABITAT_LIGHT,
   HABITAT_PALETTE,
   HABITAT_SPRITES,
+  nextHabitat,
   pickHabitat,
   type HabitatMode,
 } from "./prism-habitat";
@@ -194,7 +195,7 @@ export function PixelPets({ busy, attentive, phase, sessionKey }: PixelPetsProps
   const petRefs = useRef<Partial<Record<WalkerId, HTMLButtonElement | null>>>({});
   const patrolRef = useRef<PatrolState>(createPatrolState());
   const timers = useRef(new Map<string, number>());
-  const habitat = useHabitatMode();
+  const [habitat, cycleHabitat] = useHabitatMode();
   const lastHabitat = useRef(habitat);
 
   const later = (key: string, ms: number, run: () => void) => {
@@ -373,7 +374,7 @@ export function PixelPets({ busy, attentive, phase, sessionKey }: PixelPetsProps
                 "--pet-delay": `${pet.delay}s`,
               } as CSSProperties
             }
-            onClick={() => emote(pet.id)}
+            onClick={() => (pet.id === "habitat" ? cycleHabitat() : emote(pet.id))}
           >
             <span className="prism-pet__body">
               <PetFrames
@@ -514,15 +515,22 @@ function PixelGrid({ rows, palette, px, eyes, blink, className }: PixelGridProps
 /** 每次启动换一个搭配种子；同一小时内同一次启动里摆件不变。 */
 const HABITAT_SEED = Math.floor(Math.random() * 60);
 
-/** 十分钟看一次钟就够了，跨小时才会换摆件。 */
-function useHabitatMode(): HabitatMode {
+/**
+ * 十分钟看一次钟就够了，跨小时才会换摆件；点击摆件可以手动换到同一时段池里的下一个，
+ * 手动选的摆件保持到下一次自动换（跨小时）为止。
+ */
+function useHabitatMode(): readonly [HabitatMode, () => void] {
   const [mode, setMode] = useState(() => pickHabitat(new Date(), HABITAT_SEED));
+  const lastHour = useRef(new Date().getHours());
   useEffect(() => {
-    const timer = window.setInterval(
-      () => setMode(pickHabitat(new Date(), HABITAT_SEED)),
-      HABITAT_CHECK_MS,
-    );
+    const timer = window.setInterval(() => {
+      const now = new Date();
+      if (now.getHours() === lastHour.current) return;
+      lastHour.current = now.getHours();
+      setMode(pickHabitat(now, HABITAT_SEED));
+    }, HABITAT_CHECK_MS);
     return () => window.clearInterval(timer);
   }, []);
-  return mode;
+  const cycle = () => setMode((current) => nextHabitat(new Date(), current));
+  return [mode, cycle];
 }

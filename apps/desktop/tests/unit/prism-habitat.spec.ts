@@ -4,6 +4,7 @@ import {
   HABITAT_PALETTE,
   HABITAT_SPRITES,
   habitatPoolAt,
+  nextHabitat,
   pickHabitat,
   type HabitatMode,
 } from "../../src/features/prism/prism-habitat";
@@ -59,4 +60,17 @@ test("a prop stays stable within an hour and always comes from its pool", () => 
   for (let seed = 0; seed < 60; seed += 1) {
     expect(["lantern", "lamp", "starjar", "candle", "vinyl"]).toContain(pickHabitat(evening, seed));
   }
+});
+
+test("clicking a prop walks through the current pool and wraps around", () => {
+  const afternoon = new Date(2026, 11, 1, 14, 0);
+  const seen: HabitatMode[] = [];
+  let current: HabitatMode = "cactus";
+  for (let index = 0; index < 5; index += 1) {
+    current = nextHabitat(afternoon, current);
+    seen.push(current);
+  }
+  expect(seen).toEqual(["coffee", "books", "vinyl", "crystal", "cactus"]);
+  // 当前摆件不在时段池里（跨时段后点击）时，从池首开始。
+  expect(nextHabitat(new Date(2026, 11, 1, 18, 0), "cactus")).toBe("lantern");
 });
