@@ -77,6 +77,7 @@ import {
   type WorkspaceThreadGroup,
 } from "./thread-groups";
 import { useThreadShortcutHintsVisible } from "./thread-shortcut-hints";
+import { usePrismSidebarMotion } from "../prism/prism-sidebar-motion";
 import type { Dispatch, SetStateAction } from "react";
 import type { DesktopAppState } from "../../../contracts/desktop-state";
 import { applySnapshotIfNewer } from "../../app/desktop-app-state";
@@ -174,6 +175,8 @@ export function Sidebar(props: SidebarProps) {
     sidebarWidth === undefined ? undefined : { "--sidebar-width": `${sidebarWidth}px` };
   const [activeId, setActiveId] = useState<string | null>(null);
   const [archivedOpen, setArchivedOpen] = useState(false);
+  const sidebarRef = useRef<HTMLElement | null>(null);
+  usePrismSidebarMotion(sidebarRef);
   const [expandedHistory, setExpandedHistory] = useState<ReadonlySet<string>>(() => new Set());
   const [collapsedThreads, setCollapsedThreads] = useState<ReadonlySet<string>>(() => new Set());
   const toggleThread = (key: string) =>
@@ -447,7 +450,7 @@ export function Sidebar(props: SidebarProps) {
   }
 
   return (
-    <aside className="sidebar" id="primary-sidebar" style={sidebarWidthStyle}>
+    <aside className="sidebar" id="primary-sidebar" ref={sidebarRef} style={sidebarWidthStyle}>
       <PaneResizeHandle
         className="sidebar__resize-handle"
         label="Sidebar width"

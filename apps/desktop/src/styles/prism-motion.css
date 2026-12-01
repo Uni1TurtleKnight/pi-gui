@@ -138,6 +138,91 @@
   animation: prism-comet-tip 1.1s ease-in-out infinite;
 }
 
+/* ---- 侧栏：选中滑块、列表错峰入场、运行结束收尾 -------------------------- */
+
+/* 选中高亮从旧行滑过来：新行自己的底色先藏起来，用 ::before 带着底色从旧位置滑入。 */
+:root[data-theme-preset="prism"] .session-row--active[data-prism-glide] {
+  isolation: isolate;
+  background: transparent;
+  border-color: transparent;
+}
+
+:root[data-theme-preset="prism"] .session-row--active[data-prism-glide]::before {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  z-index: -1;
+  border: 1px solid var(--line);
+  border-radius: inherit;
+  background: var(--surface);
+  pointer-events: none;
+  animation: prism-glide var(--prism-spring-snappy-ms, 300ms)
+    var(--prism-spring-snappy, cubic-bezier(0.2, 0.9, 0.3, 1)) both;
+}
+
+/* 列表入场错峰：前 10 行每行晚 16ms，之后的行同时出现，最多 160ms。 */
+:root[data-theme-preset="prism"]
+  .session-list
+  > .session-row:not(.session-row--overlay, .session-row--dragging) {
+  animation: prism-row-in 180ms cubic-bezier(0.2, 0.8, 0.2, 1)
+    calc(min(var(--prism-row-i, 10), 10) * 16ms) backwards;
+}
+
+:root[data-theme-preset="prism"] .session-list > :nth-child(1) {
+  --prism-row-i: 0;
+}
+
+:root[data-theme-preset="prism"] .session-list > :nth-child(2) {
+  --prism-row-i: 1;
+}
+
+:root[data-theme-preset="prism"] .session-list > :nth-child(3) {
+  --prism-row-i: 2;
+}
+
+:root[data-theme-preset="prism"] .session-list > :nth-child(4) {
+  --prism-row-i: 3;
+}
+
+:root[data-theme-preset="prism"] .session-list > :nth-child(5) {
+  --prism-row-i: 4;
+}
+
+:root[data-theme-preset="prism"] .session-list > :nth-child(6) {
+  --prism-row-i: 5;
+}
+
+:root[data-theme-preset="prism"] .session-list > :nth-child(7) {
+  --prism-row-i: 6;
+}
+
+:root[data-theme-preset="prism"] .session-list > :nth-child(8) {
+  --prism-row-i: 7;
+}
+
+:root[data-theme-preset="prism"] .session-list > :nth-child(9) {
+  --prism-row-i: 8;
+}
+
+/* 运行结束：左侧一道蓝绿色条收缩淡出，底色轻闪一下。 */
+:root[data-theme-preset="prism"] .session-row[data-prism-run-done] {
+  animation: prism-row-done 760ms ease-out;
+}
+
+:root[data-theme-preset="prism"] .session-row[data-prism-run-done]::after {
+  content: "";
+  position: absolute;
+  top: 7px;
+  bottom: 7px;
+  left: 3px;
+  width: 2px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, var(--prism-blue), var(--prism-green));
+  box-shadow: 0 0 8px rgba(61, 220, 132, 0.6);
+  pointer-events: none;
+  animation: prism-run-out 760ms ease-out forwards;
+}
+
 /* ---- 关键帧 -------------------------------------------------------------- */
 
 @keyframes prism-liftoff-bubble {
@@ -203,6 +288,43 @@
   }
 }
 
+@keyframes prism-glide {
+  from {
+    translate: 0 var(--prism-glide-from, 0px);
+  }
+  to {
+    translate: 0 0;
+  }
+}
+
+@keyframes prism-row-in {
+  from {
+    opacity: 0;
+    translate: -6px 0;
+  }
+  to {
+    opacity: 1;
+    translate: 0 0;
+  }
+}
+
+@keyframes prism-row-done {
+  from {
+    background-color: rgba(61, 220, 132, 0.1);
+  }
+}
+
+@keyframes prism-run-out {
+  0% {
+    opacity: 1;
+    scale: 1 1;
+  }
+  100% {
+    opacity: 0;
+    scale: 1 0.3;
+  }
+}
+
 @keyframes prism-comet-tip {
   0%,
   100% {
@@ -230,6 +352,10 @@
       .thread-switcher__panel
     ),
   :root[data-theme-preset="prism"] .queued-composer-message,
+  :root[data-theme-preset="prism"] .session-row--active[data-prism-glide]::before,
+  :root[data-theme-preset="prism"] .session-list > .session-row,
+  :root[data-theme-preset="prism"] .session-row[data-prism-run-done],
+  :root[data-theme-preset="prism"] .session-row[data-prism-run-done]::after,
   :root[data-theme-preset="prism"] .timeline-item--assistant[data-prism-streaming] *::after,
   .prism-liftoff-ring {
     animation: none !important;
