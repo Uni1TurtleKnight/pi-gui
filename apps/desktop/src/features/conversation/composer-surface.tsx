@@ -7,7 +7,7 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import type { ComposerAttachment } from "../../../contracts/desktop-state";
+import type { ComposerAttachment, SessionStatus } from "../../../contracts/desktop-state";
 import type { MentionOption } from "./hooks/use-mention-menu";
 import type {
   ComposerSlashCommand,
@@ -35,8 +35,10 @@ type ExtensionMentionOption = Extract<MentionOption, { kind: "extension" }>;
 type FileMentionOption = Extract<MentionOption, { kind: "file" }>;
 
 interface ComposerSurfaceProps {
-  /** 会话正在生成：Prism 主题下流光加速、宠物走动。 */
-  readonly fxBusy?: boolean;
+  /** 会话状态：Prism 主题下驱动流光相位与宠物巡逻。 */
+  readonly fxStatus?: SessionStatus;
+  /** 当前会话标识：切换会话时特效复位，不误播完成动画。 */
+  readonly fxSessionKey?: string;
   readonly lastError?: string;
   readonly activeSlashCommand?: ComposerSlashCommand;
   readonly activeSlashCommandMeta?: string;
@@ -86,7 +88,8 @@ interface ComposerSurfaceProps {
 }
 
 export function ComposerSurface({
-  fxBusy = false,
+  fxStatus = "idle",
+  fxSessionKey = "",
   lastError,
   activeSlashCommand,
   activeSlashCommandMeta,
@@ -185,7 +188,11 @@ export function ComposerSurface({
       onDrop={handleDrop}
       onDragOver={handleDragOver}
     >
-      <PrismComposerFx busy={fxBusy} attentive={composerDraft.length > 0} />
+      <PrismComposerFx
+        status={fxStatus}
+        sessionKey={fxSessionKey}
+        attentive={composerDraft.length > 0}
+      />
       {isDragActive ? (
         <div className="composer__drop-indicator" data-testid="composer-drop-indicator">
           Drop images or files to attach

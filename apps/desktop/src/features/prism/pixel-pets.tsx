@@ -6,6 +6,7 @@ import {
   type PatrolState,
   type WalkerId,
 } from "./pet-patrol";
+import type { AuraPhase } from "./prism-aura";
 
 /*
  * 趴在输入框上沿的像素宠物。造型参照 Obsidian Prism 的 Clawd 像素语法（16 列网格、
@@ -186,9 +187,11 @@ interface PixelPetsProps {
   readonly busy: boolean;
   /** 输入框里有内容或正在输入：宠物醒着看你。 */
   readonly attentive: boolean;
+  /** 输入框辉光相位：宠物跟着对开始、完成和出错做反应。 */
+  readonly phase: AuraPhase;
 }
 
-export function PixelPets({ busy, attentive }: PixelPetsProps) {
+export function PixelPets({ busy, attentive, phase }: PixelPetsProps) {
   const [sleeping, setSleeping] = useState(false);
   const [happy, setHappy] = useState(false);
   const [returning, setReturning] = useState(false);
@@ -196,7 +199,6 @@ export function PixelPets({ busy, attentive }: PixelPetsProps) {
   const stageRef = useRef<HTMLDivElement>(null);
   const petRefs = useRef<Partial<Record<WalkerId, HTMLButtonElement | null>>>({});
   const patrolRef = useRef<PatrolState>(createPatrolState());
-  const wasBusy = useRef(busy);
   const timers = useRef(new Map<string, number>());
 
   const later = (key: string, ms: number, run: () => void) => {
@@ -288,20 +290,30 @@ export function PixelPets({ busy, attentive }: PixelPetsProps) {
     );
   };
 
-  // 生成开始冒感叹号；结束时眯眼笑，冒爱心和音符。
+  // 只对同一会话内的跳变做反应（相位由 prism-aura 判定），切换会话不会误冒表情。
+  // 开始冒感叹号；完成眯眼笑、冒爱心和音符，长任务完成一起蹦起来；出错冒问号并抖一下。
   useEffect(() => {
-    if (busy === wasBusy.current) return;
-    wasBusy.current = busy;
-    if (!busy) {
+    if (
+      phase !== "start" &&
+      phase !== "complete" &&
+      phase !== "complete-long" &&
+      phase !== "error"
+    ) {
+      return;
+    }
+    if (phase === "complete" || phase === "complete-long") {
       setHappy(true);
       later("happy", HAPPY_MS, () => setHappy(false));
     }
+    const symbolFor = (id: PetId): string => {
+      if (phase === "start") return "!";
+      if (phase === "error") return "?";
+      return id === "cat" ? "♥" : id === "clawd" ? "♪" : "+";
+    };
     PETS.forEach((pet, index) => {
-      later(`react-${pet.id}`, index * 180, () =>
-        emote(pet.id, busy ? "!" : pet.id === "cat" ? "♥" : pet.id === "clawd" ? "♪" : "+"),
-      );
+      later(`react-${pet.id}`, index * 180, () => emote(pet.id, symbolFor(pet.id)));
     });
-  }, [busy]);
+  }, [phase]);
 
   useEffect(() => {
     const pending = timers.current;
@@ -314,7 +326,13 @@ export function PixelPets({ busy, attentive }: PixelPetsProps) {
   const walkingLegs = busy || returning;
 
   return (
-    <div ref={stageRef} className="prism-pets" data-mood={mood} aria-hidden="true">
+    <div
+      ref={stageRef}
+      className="prism-pets"
+      data-mood={mood}
+      data-phase={phase}
+      aria-hidden="true"
+    >
       {PETS.map((pet) => {
         const current = emotes[pet.id];
         const eyes: Eyes = happy || current?.symbol === "♥" ? "happy" : "open";

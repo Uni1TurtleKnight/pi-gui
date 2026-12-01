@@ -62,45 +62,100 @@
     0 0 0 1px rgba(143, 162, 255, 0.12);
 }
 
-.prism-border {
+/*
+ * 流光边框：常亮的淡彩底圈 + 沿周长匀速游走的彗星。
+ * 彗星三段虚线终点对齐、越短越亮；pathLength=100，长度和位移都按周长百分比计。
+ */
+svg.prism-border {
   position: absolute;
-  inset: -1px;
+  top: -1px;
+  left: -1px;
   z-index: 0;
-  border-radius: inherit;
-  padding: 1.5px;
+  width: calc(100% + 2px);
+  height: calc(100% + 2px);
+  overflow: visible;
   pointer-events: none;
-  background: conic-gradient(
-    from var(--prism-angle),
-    transparent 0deg,
-    transparent 150deg,
-    rgba(255, 138, 61, 0.9) 190deg,
-    rgba(255, 79, 109, 0.95) 215deg,
-    rgba(255, 79, 184, 0.95) 240deg,
-    rgba(169, 112, 255, 0.95) 265deg,
-    rgba(91, 124, 255, 0.95) 295deg,
-    rgba(60, 199, 245, 0.8) 320deg,
-    transparent 350deg
-  );
-  -webkit-mask:
-    linear-gradient(#000 0 0) content-box,
-    linear-gradient(#000 0 0);
-  -webkit-mask-composite: xor;
-  mask-composite: exclude;
-  opacity: 0.55;
-  animation: prism-spin 9s linear infinite;
+  fill: none;
+  opacity: 0.7;
   transition: opacity 400ms ease;
 }
 
-.composer__surface:focus-within > .prism-border {
-  opacity: 0.8;
+.prism-border rect {
+  x: 0.75px;
+  y: 0.75px;
+  width: calc(100% - 1.5px);
+  height: calc(100% - 1.5px);
+  rx: calc(var(--radius-composer) - 0.75px);
+  fill: none;
+  stroke-width: 1.5px;
 }
 
-.prism-border[data-busy] {
+.prism-border__base {
+  stroke-opacity: 0.2;
+  transition: stroke-opacity 400ms ease;
+}
+
+.prism-border__comet {
+  stroke-linecap: round;
+  animation: prism-comet 9s linear infinite;
+}
+
+.prism-border__comet--tail {
+  stroke-opacity: 0.28;
+}
+
+.prism-border__comet--body {
+  stroke-opacity: 0.6;
+}
+
+.composer__surface:focus-within > .prism-border {
+  opacity: 0.9;
+}
+
+.prism-border:is([data-phase="start"], [data-phase="running"]) {
   opacity: 1;
+}
+
+.prism-border:is([data-phase="start"], [data-phase="running"]) .prism-border__base {
+  stroke-opacity: 0.38;
+}
+
+.prism-border:is([data-phase="start"], [data-phase="running"]) .prism-border__comet {
   animation-duration: 2.6s;
 }
 
-/* 底边彩虹线：清晰的一条线加一层模糊的光晕。 */
+/* 起跑：底圈从暗到亮铺满一圈。 */
+.prism-border[data-phase="start"] .prism-border__base {
+  animation: prism-rim-start 1.15s ease-out both;
+}
+
+/* 完成：整圈亮一下再收；长任务亮得更久。 */
+.prism-border:is([data-phase="complete"], [data-phase="complete-long"]) {
+  opacity: 1;
+}
+
+.prism-border[data-phase="complete"] .prism-border__base {
+  animation: prism-rim-flash 1.4s ease-out both;
+}
+
+.prism-border[data-phase="complete-long"] .prism-border__base {
+  animation: prism-rim-flash 2.2s ease-out both;
+}
+
+/* 出错：整圈换成红色闪两下。 */
+.prism-border[data-phase="error"] {
+  opacity: 1;
+}
+
+.prism-border[data-phase="error"] rect {
+  stroke: #ff4f6d;
+}
+
+.prism-border[data-phase="error"] .prism-border__base {
+  animation: prism-rim-error 0.9s ease-out both;
+}
+
+/* 底边彩虹线：清晰的一条线加一层模糊的光晕；::before 是完成时的白色闪光层。 */
 .prism-glow {
   position: absolute;
   left: 14px;
@@ -114,13 +169,19 @@
   background-size: 200% 100%;
   opacity: 0.7;
   animation: prism-flow 7s linear infinite;
+  transition: opacity 400ms ease;
 }
 
+.prism-glow::before,
 .prism-glow::after {
   content: "";
   position: absolute;
-  inset: -6px -4% -10px;
   border-radius: 50%;
+  pointer-events: none;
+}
+
+.prism-glow::after {
+  inset: -6px -4% -10px;
   background: inherit;
   background-size: inherit;
   animation: inherit;
@@ -128,14 +189,48 @@
   opacity: 0.75;
 }
 
-.prism-glow[data-busy] {
+.prism-glow::before {
+  inset: -8px 6% -10px;
+  background: radial-gradient(closest-side, rgba(255, 255, 255, 0.85), transparent);
+  filter: blur(10px);
+  opacity: 0;
+}
+
+.prism-glow:is([data-phase="start"], [data-phase="running"]) {
   opacity: 1;
   animation-duration: 2.2s;
 }
 
-.prism-glow[data-busy]::after {
+.prism-glow:is([data-phase="start"], [data-phase="running"])::after {
   opacity: 1;
   filter: blur(16px);
+}
+
+/* 只动 transform 和 opacity，过渡相位都是一次性的，不增加常驻开销。 */
+.prism-glow[data-phase="start"]::after {
+  animation:
+    prism-flow 2.2s linear infinite,
+    prism-aura-start 1.15s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+.prism-glow[data-phase="complete"]::before {
+  animation: prism-aura-flash 1.4s ease-out both;
+}
+
+.prism-glow[data-phase="complete-long"]::before {
+  animation: prism-aura-flash-long 2.2s ease-out both;
+}
+
+.prism-glow[data-phase="error"] {
+  opacity: 1;
+  background-image: linear-gradient(90deg, transparent, #ff4f6d, #ff2d55, #ff4f6d, transparent);
+}
+
+.prism-glow[data-phase="error"]::after {
+  opacity: 1;
+  animation:
+    prism-flow 2.2s linear infinite,
+    prism-aura-error 0.9s ease-out both;
 }
 
 /* 输入框内容压在特效层之上。 */
@@ -371,6 +466,11 @@
 
 .prism-pet[data-emote] .prism-pet__body {
   animation: prism-jump 0.5s cubic-bezier(0.3, 1.6, 0.5, 1);
+}
+
+/* 出错时不蹦，原地抖两下。 */
+.prism-pets[data-phase="error"] .prism-pet[data-emote] .prism-pet__body {
+  animation: prism-shake 0.45s ease-in-out 2;
 }
 
 .prism-pet__emote {
@@ -933,6 +1033,125 @@
   }
 }
 
+@keyframes prism-comet {
+  from {
+    stroke-dashoffset: var(--comet-len);
+  }
+  to {
+    stroke-dashoffset: calc(var(--comet-len) - 100);
+  }
+}
+
+@keyframes prism-rim-start {
+  from {
+    stroke-opacity: 0;
+  }
+  60% {
+    stroke-opacity: 0.7;
+  }
+}
+
+@keyframes prism-rim-flash {
+  0% {
+    stroke-opacity: 0.38;
+  }
+  18% {
+    stroke-opacity: 1;
+  }
+}
+
+@keyframes prism-rim-error {
+  0%,
+  40% {
+    stroke-opacity: 1;
+  }
+  20%,
+  60% {
+    stroke-opacity: 0.35;
+  }
+  80% {
+    stroke-opacity: 0.8;
+  }
+}
+
+@keyframes prism-aura-start {
+  from {
+    opacity: 0;
+    transform: scale(0.35, 2.2);
+  }
+  55% {
+    opacity: 1;
+    transform: scale(1.02, 1.5);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes prism-aura-flash {
+  0% {
+    opacity: 0;
+    transform: scale(0.6, 1);
+  }
+  20% {
+    opacity: 0.9;
+    transform: scale(1, 2.2);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.05, 1);
+  }
+}
+
+@keyframes prism-aura-flash-long {
+  0% {
+    opacity: 0;
+    transform: scale(0.6, 1);
+  }
+  15%,
+  35% {
+    opacity: 1;
+    transform: scale(1.04, 3);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.08, 1);
+  }
+}
+
+@keyframes prism-aura-error {
+  0%,
+  40% {
+    opacity: 1;
+    transform: scaleY(2);
+  }
+  20%,
+  60% {
+    opacity: 0.4;
+    transform: scaleY(1.2);
+  }
+  100% {
+    opacity: 0.8;
+    transform: none;
+  }
+}
+
+@keyframes prism-shake {
+  0%,
+  100% {
+    transform: translateX(0);
+  }
+  20%,
+  60% {
+    transform: translateX(-2px);
+  }
+  40%,
+  80% {
+    transform: translateX(2px);
+  }
+}
+
 @keyframes prism-flow {
   from {
     background-position: 0% 0;
@@ -1058,7 +1277,9 @@
 
 @media (prefers-reduced-motion: reduce) {
   .prism-border,
+  .prism-border rect,
   .prism-glow,
+  .prism-glow::before,
   .prism-glow::after,
   .prism-pet,
   .prism-pet__body,
@@ -1067,5 +1288,9 @@
   .prism-status__ring,
   .prism-status__dot {
     animation: none !important;
+  }
+
+  .prism-border__comet {
+    display: none;
   }
 }
