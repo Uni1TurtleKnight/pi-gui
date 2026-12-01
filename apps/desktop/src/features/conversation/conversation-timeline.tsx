@@ -1,6 +1,7 @@
 import {
   memo,
   useCallback,
+  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -26,6 +27,7 @@ import type { OpenTurnChange } from "./turn-changes-card";
 import type { WorkspaceFileLine } from "./workspace-file-line";
 import { ArrowDownIcon, SparkIcon } from "../../ui/icons";
 import { pulseSonar } from "../prism/prism-motion";
+import { StreamInk } from "../prism/prism-stream-ink";
 
 interface ThreadSearchModel {
   readonly isOpen: boolean;
@@ -116,6 +118,7 @@ export function ConversationTimeline({
       return new Set([...current].filter((id) => available.has(id)));
     });
   }, [transcript]);
+  useStreamingFlourish(surfaceRef, running, transcript);
   const renderedMessageIndexById = useMemo(() => {
     const indices = new Map<string, number>();
     let index = 0;
@@ -220,6 +223,45 @@ export function ConversationTimeline({
         {annotationSelection.layer}
       </div>
     </ExtensionToolLabelsContext.Provider>
+  );
+}
+
+/**
+ * 正在流式输出的那条回复：新文字墨水淡入，末尾挂一个呼吸的彗星光标。
+ * 每次提交后只查这一行的 DOM，状态挂在元素属性和 CSS 高亮上，不让整条时间线重渲染。
+ */
+function useStreamingFlourish(
+  surfaceRef: RefObject<HTMLDivElement | null>,
+  running: boolean,
+  transcript: readonly TimelineTranscriptItem[],
+): void {
+  const inkRef = useRef<StreamInk | null>(null);
+  const markedRef = useRef<Element | null>(null);
+  const last = transcript.at(-1);
+  const streamingId =
+    running && last?.kind === "message" && last.role === "assistant" ? last.id : undefined;
+
+  useLayoutEffect(() => {
+    const ink = (inkRef.current ??= new StreamInk());
+    const row = streamingId
+      ? surfaceRef.current?.querySelector(`[data-message-id="${CSS.escape(streamingId)}"]`)
+      : null;
+    const article = row?.querySelector(".timeline-item--assistant") ?? null;
+    if (markedRef.current !== article) {
+      markedRef.current?.removeAttribute("data-prism-streaming");
+      article?.setAttribute("data-prism-streaming", "");
+      markedRef.current = article;
+    }
+    const content = article?.querySelector<HTMLElement>(".message__content");
+    ink.update(streamingId && content ? { id: streamingId, content } : null);
+  });
+
+  useEffect(
+    () => () => {
+      inkRef.current?.dispose();
+      markedRef.current?.removeAttribute("data-prism-streaming");
+    },
+    [],
   );
 }
 

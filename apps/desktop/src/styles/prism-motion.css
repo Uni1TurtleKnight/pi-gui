@@ -87,6 +87,57 @@
     var(--prism-spring-bouncy, cubic-bezier(0.3, 1.4, 0.5, 1)) both;
 }
 
+/* ---- 流式回复：墨水淡入与彗星光标 ---------------------------------------- */
+
+/* 5 档由浅到深，由 prism-stream-ink.ts 按文字年龄分配；高亮只改颜色，不触发重排。 */
+:root[data-theme-preset="prism"] {
+  --prism-ink-base: var(--text-strong);
+}
+
+::highlight(prism-ink-0) {
+  color: color-mix(in srgb, var(--prism-ink-base) 16%, transparent);
+}
+
+::highlight(prism-ink-1) {
+  color: color-mix(in srgb, var(--prism-ink-base) 40%, transparent);
+}
+
+::highlight(prism-ink-2) {
+  color: color-mix(in srgb, var(--prism-ink-base) 64%, transparent);
+}
+
+::highlight(prism-ink-3) {
+  color: color-mix(in srgb, var(--prism-ink-base) 84%, transparent);
+}
+
+::highlight(prism-ink-4) {
+  color: color-mix(in srgb, var(--prism-ink-base) 95%, transparent);
+}
+
+/* 末尾的彗星光标：只挂在最后一个文字块上，代码块和表格结尾时不显示。 */
+:root[data-theme-preset="prism"]
+  .timeline-item--assistant[data-prism-streaming]
+  .message__content
+  > :is(p, h1, h2, h3, h4, h5, h6, blockquote):last-child::after,
+:root[data-theme-preset="prism"]
+  .timeline-item--assistant[data-prism-streaming]
+  .message__content
+  > :is(ul, ol):last-child
+  > li:last-child::after {
+  content: "";
+  display: inline-block;
+  width: 4px;
+  height: 0.95em;
+  margin-left: 4px;
+  border-radius: 999px;
+  vertical-align: -0.12em;
+  background: linear-gradient(180deg, #8fd8ff, #a970ff 55%, #ff4fb8);
+  box-shadow:
+    0 0 8px rgba(169, 112, 255, 0.65),
+    0 0 2px rgba(143, 216, 255, 0.9);
+  animation: prism-comet-tip 1.1s ease-in-out infinite;
+}
+
 /* ---- 关键帧 -------------------------------------------------------------- */
 
 @keyframes prism-liftoff-bubble {
@@ -152,6 +203,18 @@
   }
 }
 
+@keyframes prism-comet-tip {
+  0%,
+  100% {
+    opacity: 0.78;
+    scale: 1 0.92;
+  }
+  50% {
+    opacity: 1;
+    scale: 1 1.12;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   :root[data-theme-preset="prism"] .timeline-item--user[data-prism-liftoff] .timeline-item__bubble,
   :root[data-theme-preset="prism"] .timeline__virtual-row[data-prism-sonar]::after,
@@ -167,6 +230,7 @@
       .thread-switcher__panel
     ),
   :root[data-theme-preset="prism"] .queued-composer-message,
+  :root[data-theme-preset="prism"] .timeline-item--assistant[data-prism-streaming] *::after,
   .prism-liftoff-ring {
     animation: none !important;
   }
