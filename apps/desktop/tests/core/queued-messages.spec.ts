@@ -645,9 +645,22 @@ test("stopping a run hands its queued messages back to the composer", async () =
     const second = "Second queued message";
     await queueFollowUps(window, [first, second]);
 
-    // Plain Enter on an empty composer still stops the run.
+    // A stray Enter on an empty composer leaves the run and its queue alone.
     const composer = window.getByTestId("composer");
     await composer.press("Enter");
+    await expect(
+      window.getByTestId("queued-composer-message").filter({ hasText: second }),
+    ).toHaveCount(1);
+    const context = await selectedSessionContext(window);
+    const state = await getDesktopState(window);
+    expect(
+      state.workspaces
+        .find((workspace) => workspace.id === context.sessionRef.workspaceId)
+        ?.sessions.find((session) => session.id === context.sessionRef.sessionId)?.status,
+    ).toBe("running");
+
+    // Only the Stop button stops it.
+    await window.getByRole("button", { name: "Stop run", exact: true }).click();
 
     await expect(window.getByRole("button", { name: "Stop run", exact: true })).toHaveCount(0);
     await expect(window.getByTestId("queued-composer-messages")).toHaveCount(0);

@@ -5,6 +5,7 @@ import {
   type KeyboardEvent,
   type MutableRefObject,
   type SetStateAction,
+  useRef,
   useState,
 } from "react";
 import {
@@ -21,6 +22,7 @@ import {
   readComposerAttachmentsFromFiles,
 } from "../composer-attachments";
 import { parseTreeComposerCommand } from "../composer-commands";
+import { isStopTooSoonAfterRunStart, type RunStartMark } from "../stop-guard";
 import { formatAnnotatedPrompt } from "../annotations/annotation-prompt";
 import type { TranscriptAnnotations } from "../annotations/use-transcript-annotations";
 import type { PiDesktopApi } from "../../../../contracts/ipc";
@@ -85,8 +87,13 @@ export function useSessionComposer(params: UseSessionComposerParams) {
     setSubmittedAttachmentIds((current) => (current === submittedIds ? EMPTY_ID_SET : current));
   };
 
+  const lastRunStartRef = useRef<RunStartMark | undefined>(undefined);
+
   const stopCurrentRun = () => {
     if (!api || selectedSession?.status !== "running") return;
+    if (isStopTooSoonAfterRunStart(lastRunStartRef.current, selectedSession.id, Date.now())) {
+      return;
+    }
     // Stopping hands queued messages back to the composer, merged with the draft; the host
     // must see the latest typed draft before it merges.
     flushComposerDraft();
@@ -95,7 +102,9 @@ export function useSessionComposer(params: UseSessionComposerParams) {
     });
   };
 
-  const submitComposerDraft = (options: { readonly deliverAs?: "steer" | "followUp" } = {}) => {
+  const submitComposerDraft = (
+    options: { readonly deliverAs?: "steer" | "followUp"; readonly fromKeyboard?: boolean } = {},
+  ) => {
     if (!api || !selectedSession) {
       return;
     }
@@ -117,6 +126,9 @@ export function useSessionComposer(params: UseSessionComposerParams) {
         handleSteerQueuedMessage(nextQueued.id);
         return;
       }
+      // Enter on an empty composer never stops: a stray second Enter (e.g. after picking a
+      // slash command) used to abort the run it had just started. Stopping is the button's job.
+      if (options.fromKeyboard) return;
       stopCurrentRun();
       return;
     }
@@ -152,6 +164,11 @@ export function useSessionComposer(params: UseSessionComposerParams) {
       ? formatAnnotatedPrompt(sentAnnotations.taken, previousDraft)
       : previousDraft;
     setComposerDraft("");
+    // Only a send that starts a run flips the button to Stop; queuing keeps Stop clickable.
+    lastRunStartRef.current =
+      selectedSession.status === "running"
+        ? lastRunStartRef.current
+        : { sessionId: selectedSession.id, at: Date.now() };
     const submittedIds = new Set(composerAttachments.map((attachment) => attachment.id));
     if (submittedIds.size > 0) {
       setSubmittedAttachmentIds(submittedIds);
@@ -388,7 +405,10 @@ export function useSessionComposer(params: UseSessionComposerParams) {
       selectedSession?.status === "running"
     ) {
       event.preventDefault();
-      submitComposerDraft({ deliverAs: event.metaKey || event.ctrlKey ? "steer" : "followUp" });
+      submitComposerDraft({
+        deliverAs: event.metaKey || event.ctrlKey ? "steer" : "followUp",
+        fromKeyboard: true,
+      });
       return;
     }
 
