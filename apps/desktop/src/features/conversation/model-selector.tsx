@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type MouseEvent as ReactMouseEvent,
+} from "react";
 import type { RuntimeSnapshot } from "@pi-gui/session-driver/runtime-types";
 import {
   buildModelOptions,
@@ -22,9 +29,21 @@ interface ModelSelectorProps {
   readonly emptyModelTitle?: string;
   readonly onSetModel: (provider: string, modelId: string) => void;
   readonly onSetThinking: (level: string) => void;
+  /** 从菜单里选中模型或推理等级后调用，用来把焦点还给输入框。 */
+  readonly onAfterSelect?: () => void;
 }
 
 type OpenDropdown = "none" | "model" | "thinking";
+
+interface DropdownLayout {
+  readonly placement: "above" | "below";
+  readonly maxHeight: number | undefined;
+}
+
+// 与 CSS 中下拉框的 margin 和窗口边距保持一致，避免菜单贴边或撑出滚动条。
+const DROPDOWN_GAP = 6;
+const VIEWPORT_MARGIN = 12;
+const MIN_COMFORTABLE_HEIGHT = 260;
 
 export function ModelSelector({
   runtime,
@@ -39,8 +58,13 @@ export function ModelSelector({
   emptyModelTitle = MODEL_OPTIONS_EMPTY_TITLE,
   onSetModel,
   onSetThinking,
+  onAfterSelect,
 }: ModelSelectorProps) {
   const [open, setOpen] = useState<OpenDropdown>("none");
+  const [layout, setLayout] = useState<DropdownLayout>({
+    placement: dropdownPlacement,
+    maxHeight: undefined,
+  });
   const prism = usePrismActive();
   const [modelFilter, setModelFilter] = useState("");
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -100,6 +124,27 @@ export function ModelSelector({
     return null;
   }
 
+  const toggle = (target: Exclude<OpenDropdown, "none">, event: ReactMouseEvent<HTMLElement>) => {
+    if (open === target) {
+      setOpen("none");
+      return;
+    }
+    setLayout(measureDropdownLayout(event.currentTarget, dropdownPlacement));
+    setOpen(target);
+  };
+
+  const finishSelection = () => {
+    setOpen("none");
+    // 等菜单卸载后再聚焦，避免点击事件把焦点留在已消失的按钮上。
+    if (onAfterSelect) requestAnimationFrame(onAfterSelect);
+  };
+
+  const dropdownClassName = `model-selector__dropdown${layout.placement === "below" ? " model-selector__dropdown--below" : ""}`;
+  // 只下发可用空间，主题仍用自己的 max-height 上限。
+  const dropdownStyle = layout.maxHeight
+    ? ({ "--model-selector-space": `${layout.maxHeight}px` } as CSSProperties)
+    : undefined;
+
   return (
     <span className="model-selector" ref={containerRef}>
       {shouldRenderModelControl ? (
@@ -108,13 +153,14 @@ export function ModelSelector({
             className="model-selector__badge"
             type="button"
             disabled={disabled}
-            onClick={() => setOpen(open === "model" ? "none" : "model")}
+            onClick={(event) => toggle("model", event)}
           >
             {modelBadgeLabel}
           </button>
           {open === "model" ? (
             <div
-              className={`model-selector__dropdown ${dropdownPlacement === "below" ? "model-selector__dropdown--below" : ""}`}
+              className={dropdownClassName}
+              style={dropdownStyle}
               onWheel={(event) => event.stopPropagation()}
             >
               <div className="model-selector__filter">
@@ -140,7 +186,7 @@ export function ModelSelector({
                           if (!isActive) {
                             onSetModel(option.providerId, option.modelId);
                           }
-                          setOpen("none");
+                          finishSelection();
                         }}
                       >
                         <span className="model-selector__item-label">{option.label}</span>
@@ -162,14 +208,6 @@ export function ModelSelector({
                   ) : null}
                 </>
               ) : null}
-              {prism && thinkingLevel ? (
-                <PrismReasoningSlider
-                  levels={THINKING_OPTIONS}
-                  value={thinkingLevel}
-                  disabled={disabled}
-                  onChange={onSetThinking}
-                />
-              ) : null}
             </div>
           ) : null}
         </span>
@@ -180,13 +218,14 @@ export function ModelSelector({
             className="model-selector__badge"
             type="button"
             disabled={disabled}
-            onClick={() => setOpen(open === "thinking" ? "none" : "thinking")}
+            onClick={(event) => toggle("thinking", event)}
           >
             {thinkingLevel}
           </button>
           {open === "thinking" ? (
             <div
-              className={`model-selector__dropdown ${dropdownPlacement === "below" ? "model-selector__dropdown--below" : ""}`}
+              className={dropdownClassName}
+              style={dropdownStyle}
               onWheel={(event) => event.stopPropagation()}
             >
               {prism ? (
@@ -209,7 +248,7 @@ export function ModelSelector({
                       if (!isActive) {
                         onSetThinking(option.value);
                       }
-                      setOpen("none");
+                      finishSelection();
                     }}
                   >
                     <span className="model-selector__item-label">{option.label}</span>
@@ -223,6 +262,23 @@ export function ModelSelector({
       ) : null}
     </span>
   );
+}
+
+/** 按徽标位置选择展开方向：首选方向放不下时换到空间更大的一侧，并把高度限制在窗口内。 */
+function measureDropdownLayout(anchor: HTMLElement, preferred: "above" | "below"): DropdownLayout {
+  const rect = anchor.getBoundingClientRect();
+  const spaceAbove = rect.top - DROPDOWN_GAP - VIEWPORT_MARGIN;
+  const spaceBelow = window.innerHeight - rect.bottom - DROPDOWN_GAP - VIEWPORT_MARGIN;
+  const preferredSpace = preferred === "above" ? spaceAbove : spaceBelow;
+  const otherSpace = preferred === "above" ? spaceBelow : spaceAbove;
+  const placement =
+    preferredSpace >= MIN_COMFORTABLE_HEIGHT || preferredSpace >= otherSpace
+      ? preferred
+      : preferred === "above"
+        ? "below"
+        : "above";
+  const space = placement === "above" ? spaceAbove : spaceBelow;
+  return { placement, maxHeight: Math.max(160, Math.floor(space)) };
 }
 
 interface ModelGroup {

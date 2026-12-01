@@ -266,6 +266,13 @@ svg.prism-border {
   z-index: 1;
 }
 
+/* 下拉菜单展开时把所在层提到宠物之上，避免宠物挡住菜单内容。 */
+:root[data-theme-preset="prism"]
+  .composer__surface
+  > :not(.prism-border):not(.prism-glow):not(.prism-pets):has(.model-selector__dropdown) {
+  z-index: 5;
+}
+
 /* 停止按钮：白底加旋转彩虹环。 */
 :root[data-theme-preset="prism"] .composer__surface .button--cta-icon {
   width: 34px;
@@ -768,23 +775,24 @@ svg.prism-border {
 .prism-usage__chart svg {
   display: block;
   width: 100%;
-  height: 200px;
+  height: 202px;
   overflow: visible;
 }
 
 .prism-usage__grid {
-  stroke: rgba(255, 255, 255, 0.05);
+  stroke: rgba(255, 255, 255, 0.045);
   stroke-width: 1;
+  stroke-dasharray: 2 4;
 }
 
 :root:not(.dark) .prism-usage__grid {
-  stroke: rgba(0, 0, 0, 0.06);
+  stroke: rgba(0, 0, 0, 0.07);
 }
 
 .prism-usage__axis {
   fill: var(--muted-soft);
   font:
-    600 10px ui-monospace,
+    500 10px ui-monospace,
     "SF Mono",
     Menlo,
     monospace;
@@ -793,6 +801,11 @@ svg.prism-border {
 .prism-usage__axis--x {
   font-family: inherit;
   font-size: 10.5px;
+  transition: fill 160ms ease;
+}
+
+.prism-usage__axis--x[data-active] {
+  fill: var(--text);
 }
 
 .prism-usage__bar {
@@ -800,21 +813,44 @@ svg.prism-border {
 }
 
 .prism-usage__bar[data-dim] {
-  opacity: 0.45;
+  opacity: 0.4;
+}
+
+.prism-usage__column {
+  fill: transparent;
+  transition: fill 160ms ease;
+}
+
+.prism-usage__column[data-active] {
+  fill: rgba(169, 112, 255, 0.06);
+}
+
+.prism-usage__bar > g {
+  filter: drop-shadow(0 0 10px rgba(139, 123, 255, 0.22));
+}
+
+.prism-usage__empty {
+  fill: rgba(255, 255, 255, 0.07);
+}
+
+:root:not(.dark) .prism-usage__empty {
+  fill: rgba(0, 0, 0, 0.08);
 }
 
 .prism-usage__line {
   fill: none;
-  stroke-width: 2;
-  filter: drop-shadow(0 0 4px rgba(96, 165, 250, 0.7));
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  opacity: 0.85;
+  filter: drop-shadow(0 0 5px rgba(169, 112, 255, 0.55));
   pointer-events: none;
 }
 
 .prism-usage__peak {
-  fill: #0f1724;
-  stroke: #7dd3fc;
+  fill: #15131f;
+  stroke: #c4a8ff;
   stroke-width: 2;
-  filter: drop-shadow(0 0 6px rgba(125, 211, 252, 0.9));
+  filter: drop-shadow(0 0 6px rgba(169, 112, 255, 0.9));
   pointer-events: none;
 }
 
@@ -823,8 +859,9 @@ svg.prism-border {
   top: 0;
   right: 0;
   padding: 3px 8px;
-  border-radius: 6px;
-  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(169, 112, 255, 0.28);
+  border-radius: 7px;
+  background: rgba(120, 80, 255, 0.1);
   color: var(--text);
   font:
     600 11px ui-monospace,
@@ -931,17 +968,6 @@ svg.prism-border {
   box-shadow:
     0 0 24px rgba(140, 90, 255, 0.18),
     inset 0 1px 0 rgba(255, 255, 255, 0.05);
-}
-
-/* 模型列表可滚动时，滑块固定在菜单底部。 */
-.model-selector__dropdown > .prism-reasoning:last-child {
-  position: sticky;
-  bottom: 0;
-  z-index: 1;
-  flex-shrink: 0;
-  margin-top: 8px;
-  background:
-    linear-gradient(180deg, rgba(120, 80, 255, 0.14), rgba(120, 80, 255, 0.06)), rgb(30, 30, 38);
 }
 
 .prism-reasoning + .model-selector__group-title {
@@ -1054,7 +1080,7 @@ svg.prism-border {
 /* Prism 下的模型菜单：深色玻璃质感。 */
 :root[data-theme-preset="prism"].dark .model-selector__dropdown {
   min-width: 320px;
-  max-height: 420px;
+  max-height: min(420px, var(--model-selector-space, 420px));
   border-color: rgba(255, 255, 255, 0.09);
   background: rgba(28, 29, 35, 0.96);
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
