@@ -1,9 +1,16 @@
 import { useEffect, useRef, useState, type CSSProperties, type ReactElement } from "react";
+import {
+  createPatrolState,
+  isPatrolSettled,
+  stepPatrol,
+  type PatrolState,
+  type WalkerId,
+} from "./pet-patrol";
 
 /*
  * 趴在输入框上沿的像素宠物。造型参照 Obsidian Prism 的 Clawd 像素语法（16 列网格、
- * 无描边、1×2 竖瞳、暗部色 s），代码为本项目独立实现。动作全部用 CSS 关键帧：
- * 空闲眨眼呼吸，久不操作趴下打盹冒 z，生成时迈腿走动，点击冒像素表情。
+ * 无描边、1×2 竖瞳、暗部色 s），代码为本项目独立实现。
+ * 空闲眨眼呼吸与打盹用 CSS 关键帧，生成时由 JS 步进巡逻并执行最小间距分离、碰面掉头与撑跳越过。
  */
 
 type PetId = "clawd" | "cat" | "crystal";
@@ -162,17 +169,18 @@ const ZZZ = ["kkkk", "..k.", ".k..", "kkkk"];
 
 const PETS: readonly {
   id: PetId;
-  offset: number;
+  homeX: number;
   delay: number;
-  walk: number;
-  walkMs: number;
 }[] = [
-  // walk/walkMs 各不相同，生成时各走各的步调，不会叠在一起。
-  // 从左到右：Clawd、猫、水晶（offset 是距右侧的距离）。
-  { id: "clawd", offset: 128, delay: 0, walk: 200, walkMs: 5600 },
-  { id: "cat", offset: 64, delay: 0.35, walk: 130, walkMs: 7200 },
-  { id: "crystal", offset: 0, delay: 0.7, walk: 0, walkMs: 0 },
+  // 从左到右：Clawd、猫、水晶（homeX 为相对右上角锚点的水平位移，向左为负）。
+  { id: "clawd", homeX: -128, delay: 0 },
+  { id: "cat", homeX: -64, delay: 0.35 },
+  { id: "crystal", homeX: 0, delay: 0.7 },
 ];
+
+function isWalkerId(id: PetId): id is WalkerId {
+  return id === "clawd" || id === "cat";
+}
 
 interface PixelPetsProps {
   readonly busy: boolean;
@@ -183,7 +191,11 @@ interface PixelPetsProps {
 export function PixelPets({ busy, attentive }: PixelPetsProps) {
   const [sleeping, setSleeping] = useState(false);
   const [happy, setHappy] = useState(false);
+  const [returning, setReturning] = useState(false);
   const [emotes, setEmotes] = useState<Partial<Record<PetId, { symbol: string; key: number }>>>({});
+  const stageRef = useRef<HTMLDivElement>(null);
+  const petRefs = useRef<Partial<Record<WalkerId, HTMLButtonElement | null>>>({});
+  const patrolRef = useRef<PatrolState>(createPatrolState());
   const wasBusy = useRef(busy);
   const timers = useRef(new Map<string, number>());
 
@@ -201,6 +213,67 @@ export function PixelPets({ busy, attentive }: PixelPetsProps) {
     const timer = window.setTimeout(() => setSleeping(true), SLEEP_AFTER_MS);
     return () => window.clearTimeout(timer);
   }, [busy, attentive]);
+
+  // 生成时驱动 JS 巡逻；结束后平滑走回初始站位再停帧，空闲时 0 开销。
+  useEffect(() => {
+    const applyDom = (state: PatrolState, active: boolean) => {
+      for (const walker of state.walkers) {
+        const el = petRefs.current[walker.id];
+        if (!el) continue;
+        el.style.setProperty("--pet-x", `${walker.x.toFixed(1)}px`);
+        el.style.setProperty("--pet-y", `${walker.y}px`);
+        el.dataset.facing = walker.dir > 0 ? "right" : "left";
+        const leaping = walker.leap !== null;
+        if (leaping) el.dataset.leaping = "";
+        else delete el.dataset.leaping;
+        const moving =
+          active &&
+          !leaping &&
+          walker.pauseMs <= 0 &&
+          (busy || Math.abs(walker.x - walker.homeX) > 0.5);
+        if (moving) el.dataset.walking = "";
+        else delete el.dataset.walking;
+      }
+    };
+
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reducedMotion) {
+      patrolRef.current = createPatrolState();
+      applyDom(patrolRef.current, false);
+      setReturning(false);
+      return undefined;
+    }
+
+    if (!busy && isPatrolSettled(patrolRef.current)) {
+      applyDom(patrolRef.current, false);
+      setReturning(false);
+      return undefined;
+    }
+
+    setReturning(!busy);
+    let rafId = 0;
+    let lastTime = performance.now();
+
+    const tick = (now: number) => {
+      const dtMs = now - lastTime;
+      lastTime = now;
+      const stageWidth = stageRef.current?.parentElement?.clientWidth ?? 440;
+      stepPatrol(patrolRef.current, dtMs, { busy, stageWidth });
+
+      if (!busy && isPatrolSettled(patrolRef.current)) {
+        applyDom(patrolRef.current, false);
+        setReturning(false);
+        return;
+      }
+
+      applyDom(patrolRef.current, true);
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    applyDom(patrolRef.current, true);
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [busy]);
 
   const emote = (id: PetId, symbol?: string) => {
     setSleeping(false);
@@ -238,31 +311,38 @@ export function PixelPets({ busy, attentive }: PixelPetsProps) {
   }, []);
 
   const mood: Mood = busy ? "busy" : sleeping ? "sleep" : "idle";
+  const walkingLegs = busy || returning;
 
   return (
-    <div className="prism-pets" data-mood={mood} aria-hidden="true">
+    <div ref={stageRef} className="prism-pets" data-mood={mood} aria-hidden="true">
       {PETS.map((pet) => {
         const current = emotes[pet.id];
         const eyes: Eyes = happy || current?.symbol === "♥" ? "happy" : "open";
+        const walkerId = isWalkerId(pet.id) ? pet.id : null;
         return (
           <button
             key={pet.id}
+            ref={
+              walkerId
+                ? (node) => {
+                    petRefs.current[walkerId] = node;
+                  }
+                : undefined
+            }
             type="button"
             tabIndex={-1}
             className={`prism-pet prism-pet--${pet.id}`}
             data-emote={current ? "" : undefined}
             style={
               {
-                "--pet-offset": `${pet.offset}px`,
+                "--pet-home-x": `${pet.homeX}px`,
                 "--pet-delay": `${pet.delay}s`,
-                "--pet-walk": `${-pet.walk}px`,
-                "--pet-walk-ms": `${pet.walkMs}ms`,
               } as CSSProperties
             }
             onClick={() => emote(pet.id)}
           >
             <span className="prism-pet__body">
-              <PetFrames id={pet.id} mood={mood} eyes={eyes} />
+              <PetFrames id={pet.id} mood={mood} eyes={eyes} walking={walkingLegs} />
             </span>
             {current ? (
               <span key={current.key} className="prism-pet__emote">
@@ -288,26 +368,36 @@ export function PixelPets({ busy, attentive }: PixelPetsProps) {
   );
 }
 
-function PetFrames({ id, mood, eyes }: { id: PetId; mood: Mood; eyes: Eyes }) {
+function PetFrames({
+  id,
+  mood,
+  eyes,
+  walking,
+}: {
+  id: PetId;
+  mood: Mood;
+  eyes: Eyes;
+  walking: boolean;
+}) {
   if (id === "crystal") {
     return <PixelGrid rows={CRYSTAL} palette={PALETTES.crystal} px={PX} />;
   }
   const palette = PALETTES[id];
-  if (mood === "sleep") {
+  if (mood === "sleep" && !walking) {
     const rows = id === "clawd" ? CLAWD_SLEEP : CAT_SLEEP;
     return <PixelGrid rows={rows} palette={palette} px={PX} eyes={eyePixels(id, "shut", true)} />;
   }
   const eyePx = eyePixels(id, eyes, false);
   const blink = eyes === "open";
-  // 两帧交替：生成时是左右迈腿，空闲时猫尾巴摇摆。
+  // 两帧交替：走动时是左右迈腿，空闲时猫尾巴摇摆。
   const frameA =
     id === "clawd"
-      ? [...CLAWD_STAND, ...(mood === "busy" ? CLAWD_LEGS.walkA : CLAWD_LEGS.stand)]
-      : [...CAT_STAND, ...(mood === "busy" ? CLAWD_LEGS.walkA : CLAWD_LEGS.stand)];
+      ? [...CLAWD_STAND, ...(walking ? CLAWD_LEGS.walkA : CLAWD_LEGS.stand)]
+      : [...CAT_STAND, ...(walking ? CLAWD_LEGS.walkA : CLAWD_LEGS.stand)];
   const frameB =
     id === "clawd"
-      ? [...CLAWD_STAND, ...(mood === "busy" ? CLAWD_LEGS.walkB : CLAWD_LEGS.stand)]
-      : [...CAT_SWAY_TAIL, ...(mood === "busy" ? CLAWD_LEGS.walkB : CLAWD_LEGS.stand)];
+      ? [...CLAWD_STAND, ...(walking ? CLAWD_LEGS.walkB : CLAWD_LEGS.stand)]
+      : [...CAT_SWAY_TAIL, ...(walking ? CLAWD_LEGS.walkB : CLAWD_LEGS.stand)];
   return (
     <span className="prism-pet__frames">
       <PixelGrid

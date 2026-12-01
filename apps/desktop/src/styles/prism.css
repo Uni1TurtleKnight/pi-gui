@@ -202,14 +202,20 @@
 .prism-pet {
   position: absolute;
   bottom: -1px;
-  right: var(--pet-offset);
+  right: 0;
   display: block;
   padding: 0;
   border: 0;
   background: none;
   cursor: pointer;
   pointer-events: auto;
+  transform: translate3d(var(--pet-x, var(--pet-home-x, 0px)), var(--pet-y, 0px), 0);
   transform-origin: 50% 100%;
+  will-change: transform;
+}
+
+.prism-pet[data-leaping] {
+  z-index: 2;
 }
 
 .prism-pet__body {
@@ -231,6 +237,11 @@
 /* 两帧交替：A/B 叠放，用 steps 切换可见性，模拟像素动画的离散节拍。 */
 .prism-pet__frames {
   display: grid;
+  transform-origin: 50% 50%;
+}
+
+.prism-pet[data-facing="right"] .prism-pet__frames {
+  transform: scaleX(-1);
 }
 
 .prism-pet__frames > svg {
@@ -241,19 +252,19 @@
   visibility: hidden;
 }
 
-.prism-pets[data-mood="idle"] .prism-pet--cat .prism-pet__frame-a {
+.prism-pets[data-mood="idle"] .prism-pet--cat:not([data-walking]) .prism-pet__frame-a {
   animation: prism-frame-a 1.6s steps(1, end) infinite;
 }
 
-.prism-pets[data-mood="idle"] .prism-pet--cat .prism-pet__frame-b {
+.prism-pets[data-mood="idle"] .prism-pet--cat:not([data-walking]) .prism-pet__frame-b {
   animation: prism-frame-b 1.6s steps(1, end) infinite;
 }
 
-.prism-pets[data-mood="busy"] .prism-pet__frame-a {
+.prism-pet[data-walking] .prism-pet__frame-a {
   animation: prism-frame-a 0.4s steps(1, end) infinite;
 }
 
-.prism-pets[data-mood="busy"] .prism-pet__frame-b {
+.prism-pet[data-walking] .prism-pet__frame-b {
   animation: prism-frame-b 0.4s steps(1, end) infinite;
 }
 
@@ -340,14 +351,14 @@
   animation-delay: 2s;
 }
 
-/* 生成中：来回走动，水晶不动。 */
-.prism-pets[data-mood="busy"] .prism-pet:not(.prism-pet--crystal) {
-  animation: prism-walk var(--pet-walk-ms) ease-in-out infinite alternate;
-}
-
-.prism-pets[data-mood="busy"] .prism-pet__body {
+/* 生成中与返程走动：位移由 JS 巡逻控制，这里只控制迈步轻跳与水晶脉冲。 */
+.prism-pet[data-walking] .prism-pet__body {
   animation: prism-hop 0.4s steps(2, jump-none) infinite;
   animation-delay: var(--pet-delay);
+}
+
+.prism-pet[data-leaping] .prism-pet__body {
+  animation: none;
 }
 
 .prism-pets[data-mood="busy"] .prism-pet--crystal .prism-pet__body {
@@ -995,15 +1006,6 @@
   }
   100% {
     transform: translateY(-4px);
-  }
-}
-
-@keyframes prism-walk {
-  0% {
-    transform: translateX(0);
-  }
-  100% {
-    transform: translateX(var(--pet-walk));
   }
 }
 
