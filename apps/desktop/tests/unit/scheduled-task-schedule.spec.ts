@@ -9,6 +9,7 @@ import {
   isIanaTimeZone,
   onceActivationNeedsNewTime,
   scheduledOriginsByMessageId,
+  scheduledRunMessage,
   scheduledTaskSchedulesEqual,
   type ScheduledTaskRecord,
 } from "../../contracts/scheduled-tasks";
@@ -103,6 +104,67 @@ test("overlay matches unmatched runs by instruction and firedAt window", () => {
     },
   ]);
   expect(origins.get("msg-1")).toEqual({ taskId: "task-1", title: "Ping" });
+});
+
+test("overlay labels the framed run message by its hinted id and by text", () => {
+  const firedAt = "2026-09-21T12:00:00.000Z";
+  const task: ScheduledTaskRecord = {
+    id: "task-1",
+    title: "Ping",
+    instruction: "Say ping",
+    status: "active",
+    schedule: { kind: "interval", everyMs: 60_000 },
+    target: { kind: "new-thread", workspaceId: "ws" },
+    createdAt: "2026-09-21T11:00:00.000Z",
+    updatedAt: firedAt,
+    nextRunAt: "2026-09-21T12:01:00.000Z",
+    runs: [
+      {
+        id: "run-1",
+        sessionId: "session-1",
+        workspaceId: "ws",
+        firedAt,
+        instruction: "Say ping",
+        userMessageId: "msg-1",
+        outcome: "started",
+      },
+      {
+        id: "run-2",
+        sessionId: "session-1",
+        workspaceId: "ws",
+        firedAt: "2026-09-21T12:01:00.000Z",
+        instruction: "Say ping",
+        outcome: "started",
+      },
+    ],
+  };
+  const origins = scheduledOriginsByMessageId([task], "ws", "session-1", [
+    {
+      id: "msg-1",
+      kind: "message",
+      role: "user",
+      // Renamed after firing: the hinted message still matches on the instruction tail.
+      text: scheduledRunMessage({ title: "Old ping", instruction: "Say ping" }, firedAt),
+      createdAt: "2026-09-21T12:00:00.400Z",
+    },
+    {
+      id: "msg-2",
+      kind: "message",
+      role: "user",
+      text: scheduledRunMessage(task, "2026-09-21T12:01:00.000Z"),
+      createdAt: "2026-09-21T12:01:00.400Z",
+    },
+    {
+      id: "msg-other",
+      kind: "message",
+      role: "user",
+      text: "Unrelated note\n\nSay ping",
+      createdAt: "2026-09-21T12:02:00.000Z",
+    },
+  ]);
+  expect(origins.get("msg-1")).toEqual({ taskId: "task-1", title: "Ping" });
+  expect(origins.get("msg-2")).toEqual({ taskId: "task-1", title: "Ping" });
+  expect(origins.has("msg-other")).toBe(false);
 });
 
 test("overlay does not label a same-text user message from before firedAt", () => {

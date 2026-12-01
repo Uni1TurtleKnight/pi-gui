@@ -13,6 +13,7 @@ import {
   assertScheduledTaskSchedule,
   assertScheduledTaskTarget,
   onceActivationNeedsNewTime,
+  scheduledRunMessage,
   scheduledTaskSchedulesEqual,
   type CreateScheduledTaskInput,
   type ScheduledTaskRecord,
@@ -169,13 +170,13 @@ function isDue(task: ScheduledTaskRecord, now: Date): boolean {
 
 function lastUserMessageId(
   transcript: readonly TranscriptMessage[],
-  instruction: string,
+  text: string,
   firedAt?: string,
 ): string | undefined {
   const minCreatedAt = firedAt ? Date.parse(firedAt) : Number.NEGATIVE_INFINITY;
   for (let index = transcript.length - 1; index >= 0; index -= 1) {
     const item = transcript[index];
-    if (item?.kind !== "message" || item.role !== "user" || item.text !== instruction) {
+    if (item?.kind !== "message" || item.role !== "user" || item.text !== text) {
       continue;
     }
     const createdAt = Date.parse(item.createdAt);
@@ -487,11 +488,11 @@ async function createBackgroundSession(
 async function deliverInstruction(
   store: ScheduledTaskOwnerHost,
   sessionRef: SessionRef,
-  instruction: string,
+  text: string,
   firedAt?: string,
 ): Promise<string | undefined> {
-  const deliveredId = await store.deliverBackgroundInstruction(sessionRef, instruction);
-  return lastUserMessageId(store.transcriptFor(sessionRef), instruction, firedAt) ?? deliveredId;
+  const deliveredId = await store.deliverBackgroundInstruction(sessionRef, text);
+  return lastUserMessageId(store.transcriptFor(sessionRef), text, firedAt) ?? deliveredId;
 }
 
 interface ClaimedScheduledRun {
@@ -621,11 +622,13 @@ async function deliverClaimedRun(
   claim: ClaimedScheduledRun,
 ): Promise<void> {
   const { task, claimedAt, firedAt, sessionRef } = claim;
+  // Built once from the claimed task so a rename or edit mid-run still matches the sent message.
+  const message = scheduledRunMessage(task, firedAt);
   try {
     let outcome: { readonly userMessageId?: string } | { readonly error: unknown };
     try {
       outcome = {
-        userMessageId: await deliverInstruction(store, sessionRef, task.instruction, firedAt),
+        userMessageId: await deliverInstruction(store, sessionRef, message, firedAt),
       };
     } catch (error) {
       outcome = { error };
@@ -639,7 +642,15 @@ async function deliverClaimedRun(
       const stillClaimed = current.lastRunAt === claimedAt;
       const now = new Date(claimedAt);
       if ("error" in outcome) {
-        const failed = failedRunTask(store, current, sessionRef, firedAt, now, outcome.error);
+        const failed = failedRunTask(
+          store,
+          current,
+          sessionRef,
+          firedAt,
+          now,
+          outcome.error,
+          message,
+        );
         // A run that never started gives its claim back, as if it had not fired. If the
         // task was rescheduled, paused or completed meanwhile, keep that and only record the
         // failure.
@@ -686,11 +697,13 @@ function failedRunTask(
   firedAt: string,
   now: Date,
   error: unknown,
+  deliveredText?: string,
 ): ScheduledTaskRecord {
   const message = error instanceof Error ? error.message : String(error);
-  const failedMessageId = sessionRef
-    ? lastUserMessageId(store.transcriptFor(sessionRef), task.instruction, firedAt)
-    : undefined;
+  const failedMessageId =
+    sessionRef && deliveredText
+      ? lastUserMessageId(store.transcriptFor(sessionRef), deliveredText, firedAt)
+      : undefined;
   const failedRun: ScheduledTaskRun | undefined = sessionRef
     ? {
         id: randomUUID(),

@@ -430,6 +430,36 @@ export function filterScheduledTasks(
   });
 }
 
+const SCHEDULED_RUN_MARKER = "[Scheduled run]";
+
+/**
+ * Wraps a task's instruction for delivery. Instructions are often phrased like the schedule
+ * itself ("every weekday at 18:00 write the daily report"), and a fresh thread then mistakes
+ * them for a request to set up the task and calls the scheduled-task tools instead of doing the
+ * work. Framing the message as a run keeps the agent on the actual task.
+ */
+export function scheduledRunMessage(
+  task: Pick<ScheduledTaskRecord, "title" | "instruction">,
+  firedAt: string,
+): string {
+  return [
+    `${SCHEDULED_RUN_MARKER} The scheduled task "${task.title}" fired at ${firedAt}. ` +
+      "Carry out the instruction below now. Its timing phrases describe the existing schedule, " +
+      "not a request to set one up: do not create, update or delete scheduled tasks unless the " +
+      "instruction explicitly asks to change a scheduled task.",
+    "",
+    task.instruction,
+  ].join("\n");
+}
+
+/** Runs recorded before framing was added delivered the bare instruction, so accept both. */
+function isScheduledRunMessage(text: string, instruction: string): boolean {
+  return (
+    text === instruction ||
+    (text.startsWith(SCHEDULED_RUN_MARKER) && text.endsWith(`\n\n${instruction}`))
+  );
+}
+
 interface OriginMessage {
   readonly id: string;
   readonly kind: string;
@@ -466,13 +496,13 @@ export function scheduledOriginsByMessageId(
       userMessages.find(
         (message) =>
           message.id === run.userMessageId &&
-          message.text === run.instruction &&
+          isScheduledRunMessage(message.text ?? "", run.instruction) &&
           !used.has(message.id),
       );
     const matched =
       hinted ??
       userMessages.find((message) => {
-        if (used.has(message.id) || message.text !== run.instruction) {
+        if (used.has(message.id) || !isScheduledRunMessage(message.text ?? "", run.instruction)) {
           return false;
         }
         const createdAt = Date.parse(message.createdAt);

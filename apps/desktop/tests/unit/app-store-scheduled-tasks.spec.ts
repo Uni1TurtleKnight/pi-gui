@@ -5,7 +5,7 @@ import type {
   SessionRecord,
   TranscriptMessage,
 } from "../../contracts/desktop-state";
-import type { ScheduledTaskRecord } from "../../contracts/scheduled-tasks";
+import { scheduledRunMessage, type ScheduledTaskRecord } from "../../contracts/scheduled-tasks";
 import {
   createScheduledTaskOwner,
   type ScheduledTaskOwnerHost,
@@ -145,11 +145,50 @@ test("successful fire records a started run after background delivery", async ()
   const host = createHost({ tasks: [due] });
   const owner = createScheduledTaskOwner(host);
   await owner.fireDueScheduledTasks(new Date("2026-09-21T12:00:01.000Z"));
-  expect(host.deliverCalls).toEqual([{ sessionRef, text: "Say ping" }]);
+  const run = host.tasks[0]?.runs[0];
+  expect(host.deliverCalls).toEqual([
+    { sessionRef, text: scheduledRunMessage(due, run?.firedAt ?? "") },
+  ]);
   expect(host.tasks[0]?.status).toBe("active");
   expect(host.tasks[0]?.lastRunAt).toBe("2026-09-21T12:00:01.000Z");
   expect(host.tasks[0]?.nextRunAt).toBe("2026-09-21T12:01:01.000Z");
-  expect(host.tasks[0]?.runs[0]?.outcome).toBe("started");
+  expect(run?.outcome).toBe("started");
+  expect(run?.instruction).toBe("Say ping");
+  expect(run?.userMessageId).toBe("msg-1");
+});
+
+test("a scheduled run is framed as an execution, not a request to set up a schedule", () => {
+  const message = scheduledRunMessage(
+    { title: "Daily report", instruction: "Every weekday at 18:00 write the daily report." },
+    "2026-12-01T10:00:00.000Z",
+  );
+  expect(message).toMatch(
+    /^\[Scheduled run\] The scheduled task "Daily report" fired at 2026-12-01T10:00:00\.000Z\./,
+  );
+  expect(message).toContain("do not create, update or delete scheduled tasks");
+  expect(message.endsWith("\n\nEvery weekday at 18:00 write the daily report.")).toBe(true);
+});
+
+test("the started run links to the transcript message that carries the framed instruction", async () => {
+  const due = dueIntervalTask();
+  const host = createHost({
+    tasks: [due],
+    deliver: async (ref, text) => {
+      host.transcripts.set(`${ref.workspaceId}:${ref.sessionId}`, [
+        {
+          id: "framed-msg",
+          kind: "message",
+          role: "user",
+          text,
+          createdAt: new Date(Date.now() + 1_000).toISOString(),
+        },
+      ]);
+      return "queued-id";
+    },
+  });
+  const owner = createScheduledTaskOwner(host);
+  await owner.fireDueScheduledTasks(new Date("2026-09-21T12:00:01.000Z"));
+  expect(host.tasks[0]?.runs[0]?.userMessageId).toBe("framed-msg");
 });
 
 test("a due task is claimed and persisted before its run is delivered", async () => {
@@ -256,7 +295,7 @@ test("a failed claim save still delivers the tasks claimed before it", async () 
   await expect(owner.fireDueScheduledTasks(new Date("2026-09-21T12:00:01.000Z"))).rejects.toThrow(
     "disk full",
   );
-  expect(host.deliverCalls.map((call) => call.text)).toEqual(["Say ping"]);
+  expect(host.deliverCalls.map((call) => call.text.split("\n").at(-1))).toEqual(["Say ping"]);
   expect(host.tasks.find((task) => task.id === "task-1")?.runs[0]?.outcome).toBe("started");
 });
 
