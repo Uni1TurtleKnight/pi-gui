@@ -1,10 +1,18 @@
 import { expect, test } from "@playwright/test";
-import { sessionKey, type SessionRef, type SessionRunOutcome } from "@pi-gui/session-driver";
+import {
+  sessionKey,
+  type SessionRef,
+  type SessionRunOutcome,
+  type SessionSnapshot,
+} from "@pi-gui/session-driver";
 import type {
   OrchestrationChildThread,
   OrchestrationSupervisionLoop,
 } from "../../contracts/desktop-state";
-import { createOrchestrationOwner } from "../../electron/orchestration/app-store-orchestration";
+import {
+  createOrchestrationOwner,
+  type ChildRunEndEvent,
+} from "../../electron/orchestration/app-store-orchestration";
 
 const timestamp = "2026-11-30T00:00:00.000Z";
 
@@ -42,10 +50,10 @@ function child(
   };
 }
 
-function fixture(outcome: SessionRunOutcome | undefined, fail = false) {
+function fixture(children: readonly OrchestrationChildThread[], fail = false) {
   const deliveries: { ref: string; text: string }[] = [];
   const host = {
-    lastRunOutcome: () => outcome,
+    orchestrationChildren: () => children,
     deliverBackgroundInstruction: async (ref: SessionRef, text: string) => {
       deliveries.push({ ref: sessionKey(ref), text });
       if (fail) throw new Error("archived");
@@ -58,14 +66,32 @@ function fixture(outcome: SessionRunOutcome | undefined, fail = false) {
   return { owner, deliveries };
 }
 
+const childRef = { workspaceId: "ws", sessionId: "child" };
 const parentKey = sessionKey({ workspaceId: "ws", sessionId: "parent" });
 
-test("a child reaching the wake gate notifies its parent once", () => {
-  const f = fixture("completed");
-  const woken = child("complete", "wake");
-  f.owner.notifyParentsOfFinishedChildren([child("running", "continue")], [woken]);
-  // A repeated projection of an already woken child must not notify again.
-  f.owner.notifyParentsOfFinishedChildren([woken], [woken]);
+function completed(
+  outcome: SessionRunOutcome | undefined,
+  sessionRef: SessionRef = childRef,
+  queued = 0,
+): ChildRunEndEvent {
+  const snapshot = {
+    ref: sessionRef,
+    status: "idle",
+    ...(outcome ? { lastRunOutcome: outcome } : {}),
+    ...(queued > 0
+      ? { queuedMessages: Array.from({ length: queued }, (_, i) => ({ id: `q${i}` })) }
+      : {}),
+  } as unknown as SessionSnapshot;
+  return { type: "runCompleted", sessionRef, timestamp, snapshot };
+}
+
+function failed(sessionRef: SessionRef = childRef): ChildRunEndEvent {
+  return { type: "runFailed", sessionRef, timestamp, error: { message: "boom" } };
+}
+
+test("a child's completed run notifies its parent once per run", () => {
+  const f = fixture([child("complete", "wake")]);
+  f.owner.notifyParentsOfFinishedChildRun(completed("completed"));
   expect(f.deliveries).toHaveLength(1);
   expect(f.deliveries[0]?.ref).toBe(parentKey);
   expect(f.deliveries[0]?.text).toContain("[Child thread completed]");
@@ -73,47 +99,43 @@ test("a child reaching the wake gate notifies its parent once", () => {
 });
 
 test("a failed child tells the parent it failed", () => {
-  const f = fixture(undefined);
-  f.owner.notifyParentsOfFinishedChildren(
-    [child("running", "continue")],
-    [child("failed", "wake")],
-  );
-  expect(f.deliveries.map((entry) => entry.text)).toEqual([
-    expect.stringContaining("[Child thread failed]"),
-  ]);
+  for (const event of [failed(), completed("failed")]) {
+    const f = fixture([child("failed", "wake")]);
+    f.owner.notifyParentsOfFinishedChildRun(event);
+    expect(f.deliveries.map((entry) => entry.text)).toEqual([
+      expect.stringContaining("[Child thread failed]"),
+    ]);
+  }
 });
 
-test("stopped or interrupted children and children loaded from disk stay silent", () => {
-  for (const outcome of ["stopped", "incomplete", undefined] as const) {
-    const f = fixture(outcome);
-    f.owner.notifyParentsOfFinishedChildren(
-      [child("running", "continue")],
-      [child("complete", "wake")],
-    );
+test("stopped, unanswered or still-queued runs stay silent", () => {
+  for (const event of [
+    completed("stopped"),
+    completed("incomplete"),
+    completed(undefined),
+    completed("completed", childRef, 1),
+  ]) {
+    const f = fixture([child("complete", "wake")]);
+    f.owner.notifyParentsOfFinishedChildRun(event);
     expect(f.deliveries).toEqual([]);
   }
-  const loaded = fixture("completed");
-  loaded.owner.notifyParentsOfFinishedChildren([], [child("complete", "wake")]);
-  expect(loaded.deliveries).toEqual([]);
 });
 
-test("a stopped supervision loop does not notify", () => {
-  const f = fixture("completed");
-  f.owner.notifyParentsOfFinishedChildren(
-    [child("running", "continue")],
-    [child("complete", "stop")],
+test("runs of non-child sessions and stopped supervision loops do not notify", () => {
+  const unrelated = fixture([child("complete", "wake")]);
+  unrelated.owner.notifyParentsOfFinishedChildRun(
+    completed("completed", { workspaceId: "ws", sessionId: "parent" }),
   );
-  expect(f.deliveries).toEqual([]);
+  expect(unrelated.deliveries).toEqual([]);
+
+  const stopped = fixture([child("complete", "stop")]);
+  stopped.owner.notifyParentsOfFinishedChildRun(completed("completed"));
+  expect(stopped.deliveries).toEqual([]);
 });
 
-test("a delivery failure is swallowed instead of breaking the state update", async () => {
-  const f = fixture("completed", true);
-  expect(() =>
-    f.owner.notifyParentsOfFinishedChildren(
-      [child("running", "continue")],
-      [child("complete", "wake")],
-    ),
-  ).not.toThrow();
+test("a delivery failure is swallowed instead of breaking event handling", async () => {
+  const f = fixture([child("complete", "wake")], true);
+  expect(() => f.owner.notifyParentsOfFinishedChildRun(completed("completed"))).not.toThrow();
   await new Promise((resolve) => setTimeout(resolve, 0));
   expect(f.deliveries).toHaveLength(1);
 });

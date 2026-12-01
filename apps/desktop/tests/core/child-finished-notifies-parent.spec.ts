@@ -65,12 +65,14 @@ test("a finished child wakes its idle parent exactly once", async () => {
       },
     }),
   );
-  const harness = await launchDesktop(userDataDir, {
-    agentDir,
-    initialWorkspaces: [workspacePath],
-    scrubProviderEnv: true,
-    testMode: "background",
-  });
+  const launch = () =>
+    launchDesktop(userDataDir, {
+      agentDir,
+      initialWorkspaces: [workspacePath],
+      scrubProviderEnv: true,
+      testMode: "background",
+    });
+  let harness = await launch();
 
   try {
     const window = await harness.firstWindow();
@@ -102,6 +104,28 @@ test("a finished child wakes its idle parent exactly once", async () => {
     expect(noticeRequests()).toBe(1);
     // Later projections and supervision ticks must not repeat the notice.
     await window.waitForTimeout(1_500);
+    expect(noticeRequests()).toBe(1);
+
+    // After a restart with an unrelated thread selected, neither the parent's nor the
+    // child's transcript is loaded; opening them back and forth must not read as a
+    // fresh completion and notify again.
+    await createNamedThread(window, "Unrelated thread");
+    await harness.close();
+    harness = await launch();
+    const reopened = await harness.firstWindow();
+    for (const sessionId of [childSessionId!, parentRef.sessionId, childSessionId!]) {
+      await reopened.evaluate(
+        async (ref) => {
+          await globalThis.window.piApp!.selectSession(ref);
+        },
+        { workspaceId: parentRef.workspaceId, sessionId },
+      );
+      await reopened.waitForTimeout(800);
+    }
+    await expect
+      .poll(() => getDesktopState(reopened).then((next) => next.selectedSessionId))
+      .toBe(childSessionId);
+    await reopened.waitForTimeout(1_500);
     expect(noticeRequests()).toBe(1);
   } finally {
     await harness.close();

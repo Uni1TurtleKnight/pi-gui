@@ -148,10 +148,7 @@ export interface OrchestrationOwner {
     threadIds: readonly string[],
   ): Promise<AgentToolResult<ArchiveChildThreadsToolDetails>>;
   reconcileDueSupervisionLoops(): { readonly changed: boolean };
-  notifyParentsOfFinishedChildren(
-    previous: readonly OrchestrationChildThread[],
-    next: readonly OrchestrationChildThread[],
-  ): void;
+  notifyParentsOfFinishedChildRun(event: ChildRunEndEvent): void;
   cancelChildRunsForParent(parentRef: SessionRef): Promise<void>;
   sendChildThreadFollowUp(input: SendChildThreadFollowUpInput): Promise<DesktopAppState>;
   setChildSupervisionLoopGate(input: SetChildSupervisionLoopInput): Promise<DesktopAppState>;
@@ -191,8 +188,7 @@ export function createOrchestrationOwner(store: OrchestrationOwnerHost): Orchest
     archiveChildThreadsToolResult: (parentRef, threadIds) =>
       archiveChildThreadsToolResult(store, parentRef, threadIds),
     reconcileDueSupervisionLoops: () => reconcileDueSupervisionLoops(store),
-    notifyParentsOfFinishedChildren: (previous, next) =>
-      notifyParentsOfFinishedChildren(store, previous, next),
+    notifyParentsOfFinishedChildRun: (event) => notifyParentsOfFinishedChildRun(store, event),
     cancelChildRunsForParent: (parentRef) => cancelChildRunsForParent(store, parentRef),
     sendChildThreadFollowUp: (input) => sendChildThreadFollowUp(store, input),
     setChildSupervisionLoopGate: (input) => setChildSupervisionLoopGate(store, input),
@@ -1090,37 +1086,40 @@ export function nextSupervisionRunAt(
     .sort()[0];
 }
 
+export type ChildRunEndEvent = Extract<SessionDriverEvent, { type: "runCompleted" | "runFailed" }>;
+
 /**
  * A child's run never prompts its parent by itself, so a parent that ended its turn
- * after spawning would wait forever. When a child first reaches the wake gate, send
- * the parent a background follow-up: an idle parent resumes, a running one queues it.
+ * after spawning would wait forever. When a child's run ends, send the parent a
+ * background follow-up: an idle parent resumes, a running one queues it.
+ *
+ * Driven by the run-end event, never by projected status: projections rerun on
+ * selection, hydration and restarts, and a child whose transcript is not loaded yet
+ * reads as unstarted, so loading it later looked like a fresh completion. The driver
+ * emits one event per run, so each run notifies once however often the app restarts.
  */
-function notifyParentsOfFinishedChildren(
+function notifyParentsOfFinishedChildRun(
   store: OrchestrationOwnerHost,
-  previous: readonly OrchestrationChildThread[],
-  next: readonly OrchestrationChildThread[],
+  event: ChildRunEndEvent,
 ): void {
-  const previousById = new Map(previous.map((child) => [child.id, child] as const));
-  for (const child of next) {
-    const prior = previousById.get(child.id);
-    // Only a transition fires: children loaded from disk or already woken are skipped,
-    // so a restart or repeated projection never replays an old completion.
-    if (
-      !prior ||
-      prior.supervisionLoop?.gate === "wake" ||
-      child.supervisionLoop?.gate !== "wake" ||
-      !child.childSessionId
-    ) {
-      continue;
-    }
-    const outcome = store.lastRunOutcome(childSessionRef(child));
-    // A user-stopped child or a run cut off by quitting the app is not a result to act on.
-    if (child.status !== "failed" && outcome !== "completed" && outcome !== "failed") {
-      continue;
-    }
+  let failed = event.type === "runFailed";
+  if (event.type === "runCompleted") {
+    // A queued follow-up starts the next run right away; the parent hears when that
+    // one ends. A stopped or unanswered reply is not a result to act on.
+    if ((event.snapshot.queuedMessages?.length ?? 0) > 0) return;
+    const outcome = event.snapshot.lastRunOutcome;
+    if (outcome !== "completed" && outcome !== "failed") return;
+    failed = outcome === "failed";
+  }
+  const eventKey = sessionKey(event.sessionRef);
+  for (const child of store.orchestrationChildren()) {
+    if (!child.childSessionId || sessionKey(childSessionRef(child)) !== eventKey) continue;
+    // The parent asked to stop supervising this child.
+    const loop = child.supervisionLoop;
+    if (loop?.status === "stopped" || loop?.gate === "stop") continue;
     const parentRef = { workspaceId: child.parentWorkspaceId, sessionId: child.parentSessionId };
     void store
-      .deliverBackgroundInstruction(parentRef, formatChildFinishedNotice(child, outcome), {
+      .deliverBackgroundInstruction(parentRef, formatChildFinishedNotice(child, failed), {
         rollbackOnError: true,
       })
       .catch((error: unknown) => {
@@ -1131,11 +1130,7 @@ function notifyParentsOfFinishedChildren(
   }
 }
 
-function formatChildFinishedNotice(
-  child: OrchestrationChildThread,
-  outcome: SessionRunOutcome | undefined,
-): string {
-  const failed = child.status === "failed" || outcome === "failed";
+function formatChildFinishedNotice(child: OrchestrationChildThread, failed: boolean): string {
   return [
     `[Child thread ${failed ? "failed" : "completed"}] "${child.title}" (${child.childSessionId})`,
     `Read its result with read_thread("${child.childSessionId}"), then continue the task you delegated.`,

@@ -646,11 +646,8 @@ export class DesktopAppStore {
     };
   }
 
-  /** Every live child update goes through here so a child's first wake notifies its parent once. */
   private setOrchestrationChildren(children: readonly OrchestrationChildThread[]): void {
-    const previous = this.state.orchestrationChildren;
     this.state = { ...this.state, ...this.orchestrationChildrenState(children) };
-    this.orchestrationOwner.notifyParentsOfFinishedChildren(previous, children);
   }
 
   snapshot(): DesktopAppState {
@@ -3595,6 +3592,9 @@ export class DesktopAppStore {
       );
       if (event.type === "toolFinished") {
         await this.orchestrationOwner.handleOrchestrationThreadToolResult(event);
+      }
+      if (event.type === "runCompleted" || event.type === "runFailed") {
+        this.orchestrationOwner.notifyParentsOfFinishedChildRun(event);
       }
       this.markSessionViewedIfActivelyViewed(event.sessionRef);
       this.state = this.syncDerivedSessionState(this.state, event.sessionRef);
