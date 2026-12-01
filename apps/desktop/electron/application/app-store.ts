@@ -2967,10 +2967,14 @@ export class DesktopAppStore {
       return;
     }
 
-    const unsubscribe = this.driver.subscribe(sessionRef, (event) => {
-      this.enqueueSessionEvent(event, key);
+    // The handle stored in the map doubles as this subscription's identity, so a
+    // queued event can later prove it came from the subscription the map still holds.
+    let unsubscribeDriver: (() => void) | undefined;
+    const subscription = () => unsubscribeDriver?.();
+    unsubscribeDriver = this.driver.subscribe(sessionRef, (event) => {
+      this.enqueueSessionEvent(event, key, subscription);
     });
-    this.sessionState.sessionSubscriptions.set(key, unsubscribe);
+    this.sessionState.sessionSubscriptions.set(key, subscription);
   }
 
   /**
@@ -2982,10 +2986,14 @@ export class DesktopAppStore {
    * `chainRecoveringEventQueue` shape — so a rejection is logged and swallowed
    * rather than leaving the tail rejected and freezing the queue for that session.
    */
-  private enqueueSessionEvent(event: SessionDriverEvent, subscriptionKey: string): void {
+  private enqueueSessionEvent(
+    event: SessionDriverEvent,
+    subscriptionKey: string,
+    subscription: () => void,
+  ): void {
     const previous = this.sessionEventQueues.get(subscriptionKey) ?? Promise.resolve();
     const next = previous
-      .then(() => this.handleSessionEvent(event, subscriptionKey))
+      .then(() => this.handleSessionEvent(event, subscriptionKey, subscription))
       .catch((error) => {
         console.error(`[app-store] session event queue error for ${subscriptionKey}`, error);
       });
@@ -3001,13 +3009,24 @@ export class DesktopAppStore {
       });
   }
 
-  private migrateSessionSubscriptionKey(sourceKey: string, targetKey: string): void {
+  private migrateSessionSubscriptionKey(
+    sourceKey: string,
+    targetKey: string,
+    subscription?: () => void,
+  ): void {
     if (sourceKey === targetKey) {
       return;
     }
 
     const unsubscribe = this.sessionState.sessionSubscriptions.get(sourceKey);
     if (!unsubscribe) {
+      return;
+    }
+    // A refresh can prune the moved subscription and reopen the source session under
+    // a new one while older events still sit in the queue. Moving that new
+    // subscription would leave the target with the source's listener and no listener
+    // of its own, dropping every later event for it.
+    if (subscription && unsubscribe !== subscription) {
       return;
     }
 
@@ -3440,10 +3459,11 @@ export class DesktopAppStore {
   private async handleSessionEvent(
     event: SessionDriverEvent,
     subscriptionKey = sessionKey(event.sessionRef),
+    subscription?: () => void,
   ): Promise<void> {
     const key = sessionKey(event.sessionRef);
     if (subscriptionKey !== key) {
-      this.migrateSessionSubscriptionKey(subscriptionKey, key);
+      this.migrateSessionSubscriptionKey(subscriptionKey, key, subscription);
     }
     if (subscriptionKey === key && (await this.applyExtensionUiOnlyEvent(event))) {
       return;

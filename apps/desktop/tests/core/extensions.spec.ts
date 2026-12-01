@@ -84,6 +84,28 @@ export default function newSessionExtension(pi) {
 }
 `;
 
+// Several UI requests inside withSession arrive through the old session's
+// subscription; later requests from a background task must still reach the new one.
+const newSessionBackgroundExtensionSource = String.raw`
+export default function newSessionBackgroundExtension(pi) {
+  pi.registerCommand("spawn-child-background", {
+    description: "Create a child session and fill its draft later",
+    handler: async (_args, ctx) => {
+      await ctx.newSession({
+        withSession: async (nextCtx) => {
+          nextCtx.ui.setStatus("spawn-child-background", "Preparing draft");
+          nextCtx.ui.notify("Child session created", "info");
+          setTimeout(() => {
+            nextCtx.ui.setStatus("spawn-child-background", undefined);
+            nextCtx.ui.setEditorText("Background child draft");
+          }, 1500);
+        },
+      });
+    },
+  });
+}
+`;
+
 const packageExtensionSource = String.raw`
 export default function packageNamedExtension(pi) {
   pi.registerCommand("package-named-command", {
@@ -642,6 +664,50 @@ test("keeps a single subscription path when an extension creates a child session
     await expect(window.getByText("Resumed session", { exact: true })).toHaveCount(
       resumedCountBefore,
     );
+  } finally {
+    await harness.close();
+  }
+});
+
+test("keeps delivering a child session's UI requests sent after its command returns", async () => {
+  test.setTimeout(60_000);
+  const userDataDir = await makeUserDataDir();
+  const workspacePath = await makeWorkspace("extensions-new-session-background-workspace");
+  await writeProjectExtension(
+    workspacePath,
+    "new-session-background-extension.ts",
+    newSessionBackgroundExtensionSource,
+  );
+
+  const harness = await launchDesktop(userDataDir, {
+    initialWorkspaces: [workspacePath],
+    testMode: "background",
+  });
+
+  try {
+    const window = await harness.firstWindow();
+    await createSessionViaIpc(window, workspacePath, "Parent session");
+    const parentSessionId = (await getDesktopState(window)).selectedSessionId;
+
+    const composer = window.getByTestId("composer");
+    await composer.fill("/spawn-child-background ");
+    await composer.press("Enter");
+
+    await expect
+      .poll(async () => (await getDesktopState(window)).selectedSessionId)
+      .not.toBe(parentSessionId);
+    await expect(composer).toHaveValue("Background child draft", { timeout: 10_000 });
+    await expect
+      .poll(async () => {
+        const state = await getDesktopState(window);
+        const childKey = Object.keys(state.sessionExtensionUiBySession).find((key) =>
+          key.endsWith(`:${state.selectedSessionId}`),
+        );
+        return childKey
+          ? state.sessionExtensionUiBySession[childKey]?.statuses.map((status) => status.key)
+          : undefined;
+      })
+      .toEqual([]);
   } finally {
     await harness.close();
   }
