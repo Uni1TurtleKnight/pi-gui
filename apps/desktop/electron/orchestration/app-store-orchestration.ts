@@ -54,6 +54,7 @@ import type {
   ListThreadsToolDetails,
   OrchestrationThreadListEntry,
   ReadThreadToolDetails,
+  SendMessageToThreadInput,
   SendMessageToThreadToolDetails,
 } from "./orchestration-runtime";
 import {
@@ -138,7 +139,7 @@ interface OrchestrationOwnerHost {
   deliverBackgroundInstruction(
     sessionRef: SessionRef,
     text: string,
-    options: { readonly rollbackOnError: true },
+    options: { readonly rollbackOnError: true; readonly deliverAs?: "steer" | "followUp" },
   ): Promise<string | undefined>;
 }
 
@@ -179,7 +180,7 @@ export interface OrchestrationOwner {
   ): Promise<AgentToolResult<ReadThreadToolDetails>>;
   sendMessageToThreadToolResult(
     parentRef: SessionRef,
-    input: { readonly threadId: string; readonly message: string },
+    input: SendMessageToThreadInput,
   ): Promise<AgentToolResult<SendMessageToThreadToolDetails>>;
 }
 
@@ -855,8 +856,9 @@ async function readThreadToolResult(
 async function sendMessageToThreadToolResult(
   store: OrchestrationOwnerHost,
   parentRef: SessionRef,
-  input: { readonly threadId: string; readonly message: string },
+  input: SendMessageToThreadInput,
 ): Promise<AgentToolResult<SendMessageToThreadToolDetails>> {
+  const deliverAs = input.deliverAs ?? "followUp";
   const target = resolveThreadTarget(store, parentRef, input.threadId);
   if (typeof target === "string") {
     return sendMessageToThreadErrorResult(input.threadId, input.message, target);
@@ -886,14 +888,14 @@ async function sendMessageToThreadToolResult(
           },
           input.message,
         ),
-        { rollbackOnError: true },
+        { rollbackOnError: true, deliverAs },
       );
     } catch (error) {
       return sendMessageToThreadErrorResult(input.threadId, input.message, errorMessage(error));
     }
   } else {
     await store.submitComposerToSession(target.sessionRef, input.message, [], {
-      deliverAs: "followUp",
+      deliverAs,
       allowCommands: false,
     });
   }
@@ -917,6 +919,7 @@ async function sendMessageToThreadToolResult(
     status,
     queuedMessageCount: queuedMessages.length,
     message: input.message,
+    deliverAs,
     ...(crossProject && targetProject ? { project: targetProject.name } : {}),
   };
 
@@ -2055,10 +2058,12 @@ function formatCreateChildThreadResult(result: CreateChildThreadToolDetails): st
 }
 
 function formatSendMessageToThreadResult(result: SendMessageToThreadToolDetails): string {
-  const verb = result.status === "queued" ? "Queued" : "Sent";
+  const steering = result.status === "queued" && result.deliverAs === "steer";
+  const verb = steering ? "Steered" : result.status === "queued" ? "Queued" : "Sent";
   return (
     `${verb} message to thread ${result.threadId}` +
     (result.project ? ` in project ${result.project}` : "") +
+    (steering ? "; it will be delivered after the thread's current tool call" : "") +
     "." +
     (result.queuedMessageCount && result.queuedMessageCount > 0
       ? ` Pending messages: ${result.queuedMessageCount}.`

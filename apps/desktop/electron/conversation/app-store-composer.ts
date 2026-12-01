@@ -192,7 +192,10 @@ export interface ConversationOwner {
   deliverBackgroundInstruction(
     sessionRef: SessionRef,
     text: string,
-    options?: { readonly rollbackOnError?: boolean },
+    options?: {
+      readonly rollbackOnError?: boolean;
+      readonly deliverAs?: "steer" | "followUp";
+    },
   ): Promise<string | undefined>;
 }
 
@@ -788,7 +791,7 @@ async function deliverBackgroundInstruction(
   store: ComposerStore,
   sessionRef: SessionRef,
   text: string,
-  options: { readonly rollbackOnError?: boolean } = {},
+  options: { readonly rollbackOnError?: boolean; readonly deliverAs?: "steer" | "followUp" } = {},
 ): Promise<string | undefined> {
   const instruction = text.trim();
   if (!instruction) {
@@ -809,7 +812,7 @@ async function deliverBackgroundInstruction(
     const nextMessage = buildQueuedComposerMessage({
       text: instruction,
       attachments: [],
-      mode: "followUp",
+      mode: options.deliverAs ?? "followUp",
     });
     const nextQueuedMessages = [...store.getQueuedComposerMessages(sessionRef), nextMessage];
     await store.driver.replaceQueuedMessages(

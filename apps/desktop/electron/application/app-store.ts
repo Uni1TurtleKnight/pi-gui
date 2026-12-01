@@ -1288,7 +1288,11 @@ export class DesktopAppStore {
 
   async sendMessageToThreadToolResult(
     parentRef: SessionRef,
-    input: { readonly threadId: string; readonly message: string },
+    input: {
+      readonly threadId: string;
+      readonly message: string;
+      readonly deliverAs?: "steer" | "followUp";
+    },
   ) {
     await this.initialize();
     return this.orchestrationOwner.sendMessageToThreadToolResult(parentRef, input);

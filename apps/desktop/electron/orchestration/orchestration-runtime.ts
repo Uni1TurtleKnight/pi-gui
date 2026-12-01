@@ -111,10 +111,20 @@ export interface ReadThreadToolDetails {
   readonly error?: string;
 }
 
+/** steer interrupts a running thread after its current tool call; followUp waits for the turn to end. */
+export type ThreadMessageDelivery = "steer" | "followUp";
+
+export interface SendMessageToThreadInput {
+  readonly threadId: string;
+  readonly message: string;
+  readonly deliverAs?: ThreadMessageDelivery;
+}
+
 export interface SendMessageToThreadToolDetails {
   readonly action: typeof sendMessageToThreadAction;
   readonly threadId: string;
   readonly message: string;
+  readonly deliverAs?: ThreadMessageDelivery;
   readonly workspaceId?: string;
   readonly sessionId?: string;
   readonly status?: "queued" | "sent";
@@ -143,7 +153,7 @@ export interface OrchestrationRuntimeBridge {
   ) => Promise<AgentToolResult<ReadThreadToolDetails>>;
   readonly sendMessageToThread: (
     ctx: ExtensionContext,
-    input: { readonly threadId: string; readonly message: string },
+    input: SendMessageToThreadInput,
   ) => Promise<AgentToolResult<SendMessageToThreadToolDetails>>;
 }
 
@@ -288,6 +298,7 @@ function createSendMessageToThreadTool(
     promptGuidelines: [
       "Use send_message_to_thread to follow up with an existing child, sibling, or other-project pi-gui thread.",
       "Use a thread id returned by list_threads or create_child_thread.",
+      "Pass deliver_as steer when a running thread must change course now (stop a wrong approach, switch method); the default followUp waits until its current turn ends.",
     ],
     parameters: {
       type: "object",
@@ -299,6 +310,12 @@ function createSendMessageToThreadTool(
         message: {
           type: "string",
           description: "Follow-up message to send.",
+        },
+        deliver_as: {
+          type: "string",
+          enum: ["followUp", "steer"],
+          description:
+            "followUp (default) queues until the running thread finishes its turn; steer interrupts it after the current tool call. Idle threads receive the message immediately either way.",
         },
       },
       required: ["thread_id", "message"],
@@ -319,7 +336,11 @@ function createSendMessageToThreadTool(
           },
         };
       }
-      return bridge.sendMessageToThread(ctx, { threadId, message });
+      return bridge.sendMessageToThread(ctx, {
+        threadId,
+        message,
+        deliverAs: deliverAsFromParams(params),
+      });
     },
   };
 }
@@ -451,7 +472,7 @@ export function readThreadIdFromToolOutput(output: unknown): string | undefined 
 
 export function sendMessageToThreadFromToolOutput(
   output: unknown,
-): { readonly threadId: string; readonly message: string } | undefined {
+): SendMessageToThreadInput | undefined {
   const details = toolOutputDetails(output);
   if (details?.action !== sendMessageToThreadAction) {
     return undefined;
@@ -461,7 +482,7 @@ export function sendMessageToThreadFromToolOutput(
   if (!threadId || !message) {
     return undefined;
   }
-  return { threadId, message };
+  return { threadId, message, deliverAs: deliverAsFromParams(details) };
 }
 
 function toolOutputDetails(output: unknown): Record<string, unknown> | undefined {
@@ -488,6 +509,14 @@ function messageFromParams(params: unknown): string | undefined {
   }
   const message = stringParam(params, "message") ?? stringParam(params, "text");
   return message || undefined;
+}
+
+function deliverAsFromParams(params: unknown): ThreadMessageDelivery {
+  if (!isRecord(params)) {
+    return "followUp";
+  }
+  const value = stringParam(params, "deliver_as") ?? stringParam(params, "deliverAs");
+  return value === "steer" ? "steer" : "followUp";
 }
 
 function stringParam(params: Record<string, unknown>, key: string): string | undefined {

@@ -137,6 +137,13 @@ test("create_child_thread returns after a slow worker starts, before its turn co
       params: { thread_id: child!.id, message: "Finish the current work, then verify it." },
     });
     expect(queued.details?.queuedMessageCount).toBeGreaterThan(0);
+    const steered = await runOrchestrationRuntimeTool(harness, {
+      toolName: "send_message_to_thread",
+      sessionRef: parentRef,
+      params: { thread_id: child!.id, message: "Stop and switch method.", deliver_as: "steer" },
+    });
+    expect(steered.details).toMatchObject({ status: "queued", deliverAs: "steer" });
+    expect(steered.content[0]).toMatchObject({ text: expect.stringMatching(/^Steered message/) });
     const skippedQueue = await runOrchestrationRuntimeTool(harness, {
       toolName: "archive_child_threads",
       sessionRef: parentRef,
