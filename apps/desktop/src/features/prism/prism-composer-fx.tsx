@@ -81,7 +81,7 @@ function PrismComposerFxLayers({ status, sessionKey, attentive }: PrismComposerF
           />
         ))}
       </svg>
-      <PixelPets busy={busy} attentive={attentive} phase={phase} />
+      <PixelPets busy={busy} attentive={attentive} phase={phase} sessionKey={sessionKey} />
     </>
   );
 }

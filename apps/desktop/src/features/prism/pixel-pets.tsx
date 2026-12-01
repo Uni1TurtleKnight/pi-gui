@@ -7,6 +7,7 @@ import {
   type WalkerId,
 } from "./pet-patrol";
 import type { AuraPhase } from "./prism-aura";
+import { flashAttribute } from "./prism-motion";
 
 /*
  * 趴在输入框上沿的像素宠物。造型参照 Obsidian Prism 的 Clawd 像素语法（16 列网格、
@@ -22,6 +23,10 @@ const PX = 3;
 const SYMBOL_PX = 2;
 const SLEEP_AFTER_MS = 20_000;
 const HAPPY_MS = 1800;
+/** 换会话的潜下-蹦出总时长，和 prism.css 的 prism-pet-hop 对齐（含最大错峰延迟）。 */
+const HOP_MS = 1100;
+const DAYPART_CHECK_MS = 10 * 60_000;
+let lastPetSessionKey: string | null = null;
 
 const PALETTES: Record<PetId, Readonly<Record<string, string>>> = {
   clawd: { "#": "#d97757", s: "#bf684c", o: "#141413" },
@@ -189,9 +194,11 @@ interface PixelPetsProps {
   readonly attentive: boolean;
   /** 输入框辉光相位：宠物跟着对开始、完成和出错做反应。 */
   readonly phase: AuraPhase;
+  /** 当前会话标识（新建页为空）：切换会话时宠物潜下去再从新会话里蹦出来。 */
+  readonly sessionKey: string;
 }
 
-export function PixelPets({ busy, attentive, phase }: PixelPetsProps) {
+export function PixelPets({ busy, attentive, phase, sessionKey }: PixelPetsProps) {
   const [sleeping, setSleeping] = useState(false);
   const [happy, setHappy] = useState(false);
   const [returning, setReturning] = useState(false);
@@ -200,6 +207,7 @@ export function PixelPets({ busy, attentive, phase }: PixelPetsProps) {
   const petRefs = useRef<Partial<Record<WalkerId, HTMLButtonElement | null>>>({});
   const patrolRef = useRef<PatrolState>(createPatrolState());
   const timers = useRef(new Map<string, number>());
+  const daypart = useDaypart();
 
   const later = (key: string, ms: number, run: () => void) => {
     window.clearTimeout(timers.current.get(key));
@@ -315,6 +323,17 @@ export function PixelPets({ busy, attentive, phase }: PixelPetsProps) {
     });
   }, [phase]);
 
+  // 换会话：潜下去再蹦出来，像是跟着跳进了新的会话。输入框按会话重新挂载，
+  // 所以用模块级变量记住上一个会话；应用刚启动的第一次挂载不播。
+  useEffect(() => {
+    if (!sessionKey) return;
+    const previous = lastPetSessionKey;
+    lastPetSessionKey = sessionKey;
+    if (previous !== null && previous !== sessionKey) {
+      flashAttribute(stageRef.current, "data-hop", HOP_MS);
+    }
+  }, [sessionKey]);
+
   useEffect(() => {
     const pending = timers.current;
     return () => {
@@ -331,8 +350,10 @@ export function PixelPets({ busy, attentive, phase }: PixelPetsProps) {
       className="prism-pets"
       data-mood={mood}
       data-phase={phase}
+      data-daypart={daypart}
       aria-hidden="true"
     >
+      <HabitatSky daypart={daypart} />
       {PETS.map((pet) => {
         const current = emotes[pet.id];
         const eyes: Eyes = happy || current?.symbol === "♥" ? "happy" : "open";
@@ -482,5 +503,71 @@ function PixelGrid({ rows, palette, px, eyes, blink, className }: PixelGridProps
         </g>
       ) : null}
     </svg>
+  );
+}
+
+// ---- 昼夜栖息地 ------------------------------------------------------------
+
+export type Daypart = "dawn" | "day" | "dusk" | "night";
+
+/** 按本地时间分四段：清晨 5-8 点、白天 8-17 点、黄昏 17-20 点、夜里 20-5 点。 */
+export function daypartAt(hour: number): Daypart {
+  if (hour >= 5 && hour < 8) return "dawn";
+  if (hour >= 8 && hour < 17) return "day";
+  if (hour >= 17 && hour < 20) return "dusk";
+  return "night";
+}
+
+/** 十分钟看一次钟就够了，跨段时才触发重渲染。 */
+function useDaypart(): Daypart {
+  const [daypart, setDaypart] = useState(() => daypartAt(new Date().getHours()));
+  useEffect(() => {
+    const timer = window.setInterval(
+      () => setDaypart(daypartAt(new Date().getHours())),
+      DAYPART_CHECK_MS,
+    );
+    return () => window.clearInterval(timer);
+  }, []);
+  return daypart;
+}
+
+const SKY_PALETTE = {
+  X: "#f5e6a8",
+  s: "#cdb26a",
+  y: "#ffd166",
+  Y: "#ffb84d",
+  r: "#ff8a6b",
+  w: "#fff4c2",
+};
+const MOON = ["..XXX..", ".XXs...", "XXs....", "XX.....", "XXs....", ".XXs...", "..XXX.."];
+const SUN = ["...y...", ".y.Y.y.", "..YYY..", "yYYYYYy", "..YYY..", ".y.Y.y.", "...y..."];
+const DUSK_SUN = ["..rrr..", ".rYYYr.", "rYYYYYr", "......."];
+const STAR = [".w.", "www", ".w."];
+
+/** 宠物头顶的天色道具：白天太阳、黄昏落日和第一颗星、夜里月亮和星星。 */
+function HabitatSky({ daypart }: { daypart: Daypart }) {
+  return (
+    <span className="prism-pets__sky" data-daypart={daypart}>
+      {daypart === "night" ? (
+        <span className="prism-sky__body prism-sky__body--moon">
+          <PixelGrid rows={MOON} palette={SKY_PALETTE} px={SYMBOL_PX} />
+        </span>
+      ) : daypart === "dusk" ? (
+        <span className="prism-sky__body prism-sky__body--setting">
+          <PixelGrid rows={DUSK_SUN} palette={SKY_PALETTE} px={SYMBOL_PX} />
+        </span>
+      ) : (
+        <span className="prism-sky__body prism-sky__body--sun">
+          <PixelGrid rows={SUN} palette={SKY_PALETTE} px={SYMBOL_PX} />
+        </span>
+      )}
+      {daypart === "night" || daypart === "dusk"
+        ? (daypart === "night" ? [0, 1, 2] : [0]).map((index) => (
+            <span key={index} className={`prism-sky__star prism-sky__star--${index}`}>
+              <PixelGrid rows={STAR} palette={SKY_PALETTE} px={1.5} />
+            </span>
+          ))
+        : null}
+    </span>
   );
 }
