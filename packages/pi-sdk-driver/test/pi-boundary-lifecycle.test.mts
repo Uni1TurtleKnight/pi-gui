@@ -691,3 +691,54 @@ await test(
     );
   },
 );
+
+await test(
+  "a session an extension starts survives a workspace sync before its first message",
+  { timeout: 15000 },
+  async (t) => {
+    // A holder, not a let: TS would narrow a callback-assigned let to undefined.
+    const captured: { send?: (text: string) => Promise<void> } = {};
+    const h = await fixture(
+      t,
+      (model) => response(model, "Continuing"),
+      (pi) => {
+        pi.registerCommand("handoff", {
+          description: "Start a new session and send to it later, like /handoff",
+          handler: async (_args, ctx) => {
+            await ctx.newSession({
+              withSession: async (ctxNext) => {
+                captured.send = (text) => ctxNext.sendUserMessage(text);
+              },
+            });
+          },
+        });
+      },
+    );
+    await h.driver.sendUserMessage(h.ref, { text: "Original work" });
+    await h.until(() => h.completions().length > 0);
+    await h.driver.sendUserMessage(h.ref, { text: "/handoff" });
+    const send = captured.send;
+    assert.ok(send);
+    const newRef = { workspaceId: h.ref.workspaceId, sessionId: h.runtime.session.sessionId };
+    assert.notEqual(newRef.sessionId, h.ref.sessionId);
+    // The fixture scripts only the first session's model; the new session needs it too.
+    h.runtime.session.agent.streamFunction = (model) => response(model, "Continuing");
+
+    // Window focus reconciles the workspace while the extension is still preparing its message.
+    const { sessions } = await h.driver.syncWorkspace(h.workspacePath, "Boundary");
+    assert.ok(
+      sessions.some((session) => session.sessionRef.sessionId === newRef.sessionId),
+      "the not-yet-messaged session stays listed",
+    );
+
+    await send("Handoff summary");
+    await h.until(
+      () =>
+        h.runtime.session.sessionId === newRef.sessionId &&
+        h.runtime.session.messages.some((message) => message.role === "assistant"),
+    );
+    const transcript = await readFile(h.runtime.session.sessionFile!, "utf8");
+    assert.match(transcript, /Handoff summary/);
+    assert.match(transcript, /Continuing/);
+  },
+);

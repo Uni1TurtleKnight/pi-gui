@@ -2138,6 +2138,11 @@ export class SessionSupervisor {
   private async bindSessionRuntime(record: ManagedSessionRecord): Promise<void> {
     const runtime = this.requireRuntime(record);
     runtime.setRebindSession(async (session) => {
+      // An extension's newSession/fork leaves Pi's file unwritten until the first
+      // message, and a workspace reconcile drops sessions whose file is missing,
+      // disposing the live runtime (e.g. /handoff while its summary is pending).
+      // Write it now, as createSession and forkSession do.
+      forcePersistPiSession(session.sessionManager);
       this.clearExtensionUiState(record);
       this.cancelPendingHostUiRequests(record);
       await this.rebindRuntimeSession(record, session);
