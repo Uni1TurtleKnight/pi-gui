@@ -192,3 +192,46 @@ test("an archived session refuses hidden messages", async (t) => {
     (error: unknown) => (error as { code?: string }).code === "SESSION_ARCHIVED",
   );
 });
+
+test("a steer between a tool call and the final answer still counts the hidden run as completed", async (t) => {
+  let calls = 0;
+  let steerNow!: () => void;
+  const steered = new Promise<void>((resolve) => (steerNow = resolve));
+  const { driver, ref, session } = await fixture(t, (model) => {
+    calls += 1;
+    if (calls === 1) {
+      // 第一轮先调一个不存在的工具，制造 toolUse → toolResult，再在中间插入 steer。
+      const stream = createAssistantMessageEventStream();
+      const message: AssistantMessage = {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "call-1", name: "missing_tool", arguments: {} }],
+        api: model.api,
+        provider: model.provider,
+        model: model.id,
+        usage: {
+          input: 1,
+          output: 1,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 2,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        stopReason: "toolUse",
+        timestamp: Date.now(),
+      };
+      void steered.then(() => {
+        stream.push({ type: "start", partial: { ...message, content: [] } });
+        stream.push({ type: "done", reason: "toolUse", message });
+      });
+      return stream;
+    }
+    return reply(model, "done after steer");
+  });
+  const outcome = driver.sendHiddenMessage(ref, { customType: "pi-gui.steward-event", text: "HIDDEN_EVENT #1" });
+  while (!session().isStreaming) await new Promise((resolve) => setImmediate(resolve));
+  await driver.sendUserMessage(ref, { text: "steer in", deliverAs: "steer" });
+  steerNow();
+  assert.equal(await outcome, "completed");
+  const roles = session().messages.map((message) => message.role);
+  assert.ok(roles.indexOf("user") > roles.indexOf("custom"), "the steer landed inside the hidden run");
+});

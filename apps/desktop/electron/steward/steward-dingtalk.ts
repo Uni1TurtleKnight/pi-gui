@@ -133,6 +133,11 @@ export async function sweepDingTalk(input: {
       });
     }
   }
+  // 同一窗口里还没读过的会话排在前面，保证即使前面的会话一直有新消息，后面的也能轮到。
+  if (input.alreadyRead) {
+    const read = input.alreadyRead;
+    targets.sort((a, b) => Number(a.id in read) - Number(b.id in read));
+  }
   if (targets.length > MAX_TARGET_CONVERSATIONS) {
     // 没读到的会话不能当作读完，游标留在原处，下一轮（已读的按 id 去重）再读。
     complete = false;

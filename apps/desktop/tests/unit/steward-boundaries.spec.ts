@@ -290,7 +290,7 @@ test("SESSION_BUSY refusal is retried soon and not counted as a failure", async 
   expect(t.raw.deliveryFailures).toBe(0);
   expect(t.raw.pending).toHaveLength(1);
 });
-test("only a completed turn dequeues; failed retries with backoff, stopped waits for the next trigger", async () => {
+test("only a completed turn dequeues; failed backs off, stopped waits for a trigger with a 30-minute fallback", async () => {
   const t = await setup();
   t.intercept();
   const outcomes = ["failed", "stopped", "completed"];
@@ -305,9 +305,9 @@ test("only a completed turn dequeues; failed retries with backoff, stopped waits
   expect(t.delays.at(-1)).toBe(60000);
   const delaysBeforeStop = t.delays.length;
   await t.flush();
-  // 你按了停止：不排重试定时，事件留着。
+  // 你按了停止：事件留着，不马上重来，只排 30 分钟兜底。
   expect(t.raw.pending).toHaveLength(1);
-  expect(t.delays.length).toBe(delaysBeforeStop);
+  expect(t.delays.slice(delaysBeforeStop)).toEqual([1800000]);
   // 新事件到来时一起送出去。
   await notice(t.raw, "second");
   await t.flush();

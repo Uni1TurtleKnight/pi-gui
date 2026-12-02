@@ -284,7 +284,7 @@ test("more than 300 messages in one sweep are all handed over, split into severa
       .filter((entry: any) => entry.event.kind === "dingtalk")
       .flatMap((entry: any) => entry.event.result.messages);
     expect(delivered).toHaveLength(301);
-    expect(t.owner.pending.filter((entry: any) => entry.event.kind === "dingtalk").length).toBe(2);
+    expect(t.owner.pending.filter((entry: any) => entry.event.kind === "dingtalk").length).toBe(4);
   } finally {
     t.owner.stop();
   }
@@ -353,5 +353,96 @@ test("dropped events are counted across overflows and reported once delivered", 
   await t.raw.flush();
   expect(sent[0]).toContain("累计有 3 条");
   expect(t.owner.snapshotState().droppedEventCount ?? 0).toBe(0);
+  t.owner.stop();
+});
+
+/* ── 第四轮（第三次复审）问题 ───────────────────────────── */
+
+test("conversations not yet read in this window go first, so busy ones cannot starve the rest", async () => {
+  const read: string[] = [];
+  const alreadyRead = Object.fromEntries(
+    Array.from({ length: 50 }, (_, i) => [`c${i}`, "2026-12-02T11:00:00.000Z"]),
+  );
+  await sweepDingTalk({
+    start: new Date("2026-12-02T10:00:00Z"),
+    end: new Date("2026-12-02T12:00:00Z"),
+    linkedConversations: new Map(),
+    selfUserId: "self",
+    alreadyRead,
+    run: async (argv) => {
+      if (argv[1] === "+recent-conversations") {
+        return {
+          data: {
+            // 前 50 个一直有比上次读到更新的消息。
+            conversations: Array.from({ length: 51 }, (_, i) => ({
+              conversationId: `c${i}`,
+              type: "direct",
+              latestMessageTime: "2026-12-02T11:59:00Z",
+            })),
+          },
+        };
+      }
+      if (argv[1] === "+chat-messages") {
+        read.push(argv.find((arg) => arg.startsWith("--open-conversation-id="))!.split("=")[1]!);
+        return { messages: [], complete: true };
+      }
+      return { items: [] };
+    },
+  });
+  expect(read[0]).toBe("c50");
+});
+
+test("one delivery stays under the size budget; the rest follow right after", async () => {
+  const t = await setup();
+  const sizes: number[] = [];
+  t.raw.host.sendHiddenMessage = async (_: unknown, text: string) => {
+    sizes.push(text.length);
+    return "completed";
+  };
+  const big = "x".repeat(25_000);
+  for (let i = 0; i < 5; i++) await t.raw.enqueue({ kind: "notice", text: `${i}${big}` });
+  let guard = 0;
+  while (t.owner.pending.length > 0 && guard++ < 10) await t.raw.flush();
+  expect(sizes.length).toBeGreaterThan(1);
+  expect(Math.max(...sizes)).toBeLessThan(70_000);
+  expect(t.owner.pending).toEqual([]);
+  t.owner.stop();
+});
+
+test("a delivery requested while one is in flight is not swallowed", async () => {
+  const t = await setup();
+  const scheduled: number[] = [];
+  t.raw.scheduleFlush = (ms: number) => scheduled.push(ms);
+  let release!: (outcome: string) => void;
+  t.raw.host.sendHiddenMessage = () => new Promise((resolve) => (release = resolve));
+  await t.raw.enqueue({ kind: "notice", text: "old" });
+  const first = t.raw.flush();
+  while (!release) await new Promise((resolve) => setImmediate(resolve));
+  await t.raw.enqueue({ kind: "notice", text: "new" });
+  await t.raw.flush(); // 计时器在投递进行中触发
+  release("stopped");
+  await first;
+  expect(scheduled.at(-1)).toBe(1000);
+  expect(t.owner.pending).toHaveLength(2);
+  t.owner.stop();
+});
+
+test("events being delivered are never counted as dropped when the queue overflows", async () => {
+  const t = await setup();
+  let release!: (outcome: string) => void;
+  t.raw.host.sendHiddenMessage = () => new Promise((resolve) => (release = resolve));
+  for (let i = 0; i < 3; i++) await t.raw.enqueue({ kind: "notice", text: `inflight${i}` });
+  const flushing = t.raw.flush();
+  while (!release) await new Promise((resolve) => setImmediate(resolve));
+  for (let i = 0; i < 200; i++) await t.raw.enqueue({ kind: "notice", text: `later${i}` });
+  // 3 条在投递中 + 200 条新事件，超出 3 条：只丢不在投递中的最旧的 3 条。
+  expect(t.owner.snapshotState().droppedEventCount).toBe(3);
+  expect(t.owner.pending.slice(0, 3).map((entry: any) => entry.event.text)).toEqual([
+    "inflight0",
+    "inflight1",
+    "inflight2",
+  ]);
+  release("completed");
+  await flushing;
   t.owner.stop();
 });

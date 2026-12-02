@@ -67,8 +67,15 @@ export type StewardEvent =
 const MAX_MESSAGE_CHARS = 280;
 
 /** 一批事件合成一条消息送给总管。 */
-export function formatStewardEvents(events: readonly StewardEvent[], now: Date): string {
-  const lines: string[] = [`[总管事件 · ${events.length} 条 · ${formatLocal(now)}]`];
+export function formatStewardEvents(
+  events: readonly StewardEvent[],
+  now: Date,
+  batchId?: string,
+): string {
+  // 批次编号让每次投递的文本唯一，driver 据此找回“这一批”所在的那一轮。
+  const lines: string[] = [
+    `[总管事件 · ${events.length} 条 · ${formatLocal(now)}${batchId ? ` · #${batchId}` : ""}]`,
+  ];
 
   for (const event of events.filter((entry) => entry.kind === "dingtalk")) {
     const { result } = event;

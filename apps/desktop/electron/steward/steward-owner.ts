@@ -64,7 +64,9 @@ const GIVE_UP_NOTICE_AFTER = 3;
 const MAX_SEEN_MESSAGE_IDS = 5000;
 /** 待投事件上限；超出时丢最旧的并留一条说明，防止总管长期不可用时账本无限增长。 */
 const MAX_PENDING_EVENTS = 200;
-const MAX_EVENT_MESSAGES = 300;
+const MAX_EVENT_MESSAGES = 100;
+/** 一次投递的文本上限（字符），超出的事件留到下一次；单个事件超限也照样单独送。 */
+const MAX_BATCH_CHARS = 60_000;
 const MAX_EVENT_TEXT_CHARS = 500;
 const MAX_EVENT_OTHER_GROUPS = 100;
 
@@ -131,6 +133,12 @@ export class StewardOwner {
   private notifiedGiveUp = false;
   private mutateTail: Promise<void> = Promise.resolve();
   private notifier: ((sessionRef: SessionRef, title: string, body: string) => void) | undefined;
+  /** 你停掉送事件的那一轮后，只排了 30 分钟兜底；你一和总管说话就提前送。 */
+  private waitingAfterStop = false;
+  /** flush 进行中又有人要求投递：结束后补一次，不让新事件的调度被吞掉。 */
+  private flushRequested = false;
+  /** 正在投递的事件 id；队列溢出时不丢它们，也不算进丢弃数。 */
+  private inFlightIds: ReadonlySet<string> = new Set();
   private readonly now: () => Date;
 
   constructor(
@@ -387,11 +395,11 @@ export class StewardOwner {
   private handleSessionEvent(event: SessionDriverEvent): void {
     if (this.isStewardSession(event.sessionRef)) {
       // 总管空下来时把攒着的事件送进去。送事件那一轮的结果由 flush 自己处理；
-      // 已经排了定时（防抖或失败退避）就不打乱它。
+      // 已经排了定时（防抖或失败退避）就不打乱它；你停掉后排的 30 分钟兜底除外，你一说话就送。
       if (
         (event.type === "runCompleted" || event.type === "runFailed") &&
         !this.flushing &&
-        !this.flushTimer &&
+        (!this.flushTimer || this.waitingAfterStop) &&
         this.pending.length > 0
       ) {
         this.scheduleFlush(1_000);
@@ -479,7 +487,7 @@ export class StewardOwner {
           events.push({ kind: "digest", slot: digests.due.join("、"), skipped: digests.skipped });
         }
         produced = events;
-        return appendPending(next, events);
+        return appendPending(next, events, this.inFlightIds);
       });
       if (sweep?.log) void this.ledger.appendEvent(sweep.log.kind, sweep.log.data).catch(() => undefined);
       if (produced.length > 0) {
@@ -653,7 +661,7 @@ export class StewardOwner {
   }
 
   private enqueue(event: StewardEvent, urgent = false): Promise<void> {
-    const queued = this.mutate((state) => appendPending(state, [event]));
+    const queued = this.mutate((state) => appendPending(state, [event], this.inFlightIds));
     // 新事件也会把之前因你按了停止而暂停的事件一起带上。
     this.scheduleFlushFor(urgent ? 1_000 : this.config!.eventDebounceSeconds * 1000);
     return queued;
@@ -661,6 +669,7 @@ export class StewardOwner {
 
   /** 防抖，但不把最早那条事件推过最长暂存时间。 */
   private scheduleFlushFor(delayMs: number): void {
+    this.waitingAfterStop = false;
     const oldest = Math.min(Date.now(), ...this.pending.map((entry) => entry.at));
     const untilDeadline = oldest + MAX_EVENT_HOLD_MS - Date.now();
     this.scheduleFlush(Math.max(0, Math.min(delayMs, untilDeadline)));
@@ -681,20 +690,27 @@ export class StewardOwner {
    * 失败的退避重试。任何情况都不靠超时猜测成功。
    */
   private async flush(): Promise<void> {
-    // 先占锁再做任何等待，两个 flush 不会同时穿过。
-    if (this.stopped || this.flushing) return;
+    // 先占锁再做任何等待，两个 flush 不会同时穿过；进行中被要求投递就记下，结束后补。
+    if (this.stopped) return;
+    if (this.flushing) {
+      this.flushRequested = true;
+      return;
+    }
     this.flushing = true;
+    this.flushRequested = false;
+    this.waitingAfterStop = false;
     let next: { readonly delayMs: number } | undefined;
     try {
       await this.mutateTail;
       const steward = this.liveStewardSession();
-      const batch = this.pending;
-      if (!steward || batch.length === 0) return;
+      if (!steward || this.pending.length === 0) return;
       if (this.host.sessionFromState(steward)?.status === "running") {
         // 总管正在跑（你在和它对话）：等它这一轮结束（runCompleted 会再触发），兜底定时再看。
         next = { delayMs: BUSY_RETRY_MS };
         return;
       }
+      // 按字数分批：一次只送放得下的那些，剩下的紧接着下一次送，避免一个超大请求整批失败。
+      const batch = takeBatch(this.pending);
       const dropped = this.state.droppedEventCount ?? 0;
       const events = batch.map((entry) => entry.event as StewardEvent);
       if (dropped > 0) {
@@ -703,8 +719,9 @@ export class StewardOwner {
           text: `## 积压\n- 总管长时间没能处理事件，累计有 ${dropped} 条较早的事件被丢弃，请结合钉钉原文（inbox/dingtalk）核对。`,
         });
       }
-      const text = formatStewardEvents(events, this.now());
       const ids = new Set(batch.map((entry) => entry.id));
+      const text = formatStewardEvents(events, this.now(), batch[0]!.id.slice(0, 8));
+      this.inFlightIds = ids;
       const kinds = events.map((event) => event.kind);
 
       let outcome: SessionRunOutcome | "busy" | "archived";
@@ -715,6 +732,8 @@ export class StewardOwner {
         const code = (error as { code?: string }).code;
         outcome = code === "SESSION_BUSY" ? "busy" : code === "SESSION_ARCHIVED" ? "archived" : "failed";
         failure = error instanceof Error ? error.message : String(error);
+      } finally {
+        this.inFlightIds = new Set();
       }
 
       if (outcome === "completed") {
@@ -726,8 +745,8 @@ export class StewardOwner {
           droppedEventCount: Math.max(0, (state.droppedEventCount ?? 0) - dropped),
         })).catch((error: unknown) => console.error("[steward] 出队落盘失败", error));
         void this.ledger.appendEvent("events_delivered", { kinds }).catch(() => undefined);
-        // 送的过程中又有新事件进来，接着送。
-        if (this.pending.length > 0) next = { delayMs: this.config!.eventDebounceSeconds * 1000 };
+        // 这一批之外还有（分批剩下的，或送的过程中新来的），紧接着送。
+        if (this.pending.length > 0) next = { delayMs: 1_000 };
         return;
       }
       void this.ledger
@@ -738,8 +757,10 @@ export class StewardOwner {
         return;
       }
       if (outcome === "stopped" || outcome === "archived") {
-        // 你按了停止，或总管线程被归档：事件留着，不自己反复重来；
-        // 有新事件、你再和总管说话（它的一轮结束）或下次启动时再一起送。
+        // 你按了停止，或总管线程被归档：事件留着，不马上重来；有新事件、你再和总管说话
+        // （它的一轮结束）或下次启动时一起送，都没有的话 30 分钟后再试一次，避免一直卡着。
+        next = { delayMs: MAX_RETRY_DELAY_MS };
+        this.waitingAfterStop = true;
         return;
       }
       // 失败或没处理完：退避重试（最长 30 分钟一次）；连续失败几次后提醒你一次。
@@ -753,7 +774,13 @@ export class StewardOwner {
       };
     } finally {
       this.flushing = false;
-      if (next) this.scheduleFlush(next.delayMs);
+      // 进行中被要求过投递（例如你停掉时正好来了新事件），优先马上补送。
+      if (this.flushRequested && this.pending.length > 0) {
+        this.flushRequested = false;
+        this.scheduleFlush(1_000);
+      } else if (next) {
+        this.scheduleFlush(next.delayMs);
+      }
     }
   }
 
@@ -913,7 +940,11 @@ function withoutTaskWait(state: StewardState, key: string): StewardState {
   return { ...state, taskWaits: rest };
 }
 
-function appendPending(state: StewardState, events: readonly StewardEvent[]): StewardState {
+function appendPending(
+  state: StewardState,
+  events: readonly StewardEvent[],
+  inFlight: ReadonlySet<string> = new Set(),
+): StewardState {
   if (events.length === 0) return state;
   const at = Date.now();
   let pending = [
@@ -922,16 +953,33 @@ function appendPending(state: StewardState, events: readonly StewardEvent[]): St
   ];
   let droppedEventCount = state.droppedEventCount ?? 0;
   if (pending.length > MAX_PENDING_EVENTS) {
-    // 累计丢弃条数单独记账，下次送达时一并告诉总管，不靠队列里的提示条（它自己也会被挤掉）。
-    const dropped = pending.length - MAX_PENDING_EVENTS;
-    droppedEventCount += dropped;
-    pending = pending.slice(dropped);
+    // 丢最旧的、且不在投递中的；累计条数单独记账，下次送达时一并告诉总管。
+    let excess = pending.length - MAX_PENDING_EVENTS;
+    pending = pending.filter((entry) => {
+      if (excess === 0 || inFlight.has(entry.id)) return true;
+      excess -= 1;
+      droppedEventCount += 1;
+      return false;
+    });
   }
   return {
     ...state,
     pendingEvents: pending,
     ...(droppedEventCount > 0 ? { droppedEventCount } : {}),
   };
+}
+
+/** 从队首取一批：按顺序装到字数上限为止，至少一条。 */
+function takeBatch(pending: readonly StewardPendingEvent[]): StewardPendingEvent[] {
+  const batch: StewardPendingEvent[] = [];
+  let chars = 0;
+  for (const entry of pending) {
+    const size = JSON.stringify(entry.event).length;
+    if (batch.length > 0 && chars + size > MAX_BATCH_CHARS) break;
+    batch.push(entry);
+    chars += size;
+  }
+  return batch;
 }
 
 function realPath(value: string): string {
