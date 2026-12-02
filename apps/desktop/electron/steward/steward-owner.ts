@@ -143,6 +143,9 @@ export class StewardOwner {
   private batchAcked = false;
   /** 失败退避期间最早可以再试的时间；新事件也不能让它提前。 */
   private retryNotBefore = 0;
+  /** 正在投递的这批是第几次送、已经做过哪些动作（内存里同步更新，落盘异步，连续两次调用之间也拦得住）。 */
+  private currentAttempt = 0;
+  private currentEffects: StewardDeliveryEffect[] = [];
   /** flush 进行中又有人要求投递：结束后补一次，不让新事件的调度被吞掉。 */
   private flushRequested = false;
   /** 正在投递的事件 id；队列溢出时不丢它们，也不算进丢弃数。 */
@@ -311,9 +314,15 @@ export class StewardOwner {
 
   async upsertItemToolResult(input: StewardItemToolInput): Promise<AgentToolResult<unknown>> {
     await this.load();
-    // 重发的同一批事件里再新建同标题的事项，直接返回上次建的那条，不重复建。
-    if (!input.id && input.title && this.isDuplicateEffect("steward_item", input.title)) {
-      const existing = this.state.items.find((item) => item.title === input.title!.trim());
+    // 同一批事件里再新建同标题的事项，直接返回这一批之前建的那条（按记下的编号，不按标题全账本找）。
+    const createdBefore =
+      !input.id && input.title && this.currentDeliveryId
+        ? this.currentEffects.find(
+            (effect) => effect.tool === "steward_item" && effect.key === input.title!.trim() && effect.itemId,
+          )
+        : undefined;
+    if (createdBefore) {
+      const existing = this.state.items.find((item) => item.id === createdBefore.itemId);
       if (existing) {
         return {
           content: [
@@ -417,21 +426,56 @@ export class StewardOwner {
    * 处理事件期间总管执行的有副作用的动作记进这批的执行记录（落盘），
    * 重发时列给总管看，并用于挡掉重复通知、重复建事项。只读的工具不记。
    */
-  recordToolEffect(toolName: string, input: Record<string, unknown>, resultText: string, isError: boolean): void {
+  recordToolEffect(
+    toolName: string,
+    input: Record<string, unknown>,
+    resultText: string,
+    isError: boolean,
+    details?: unknown,
+  ): void {
     const deliveryId = this.currentDeliveryId;
-    if (!deliveryId || isError || !isEffectTool(toolName)) return;
-    const effect = describeEffect(toolName, input, resultText, this.now().toISOString());
-    if (!effect) return;
+    // 工具自己报告的业务失败（details.error）也不算做过。
+    const failed = isError || Boolean((details as { error?: unknown } | undefined)?.error);
+    if (!deliveryId || failed || !isEffectTool(toolName)) return;
+    const effect = describeEffect(toolName, input, resultText, details, this.now().toISOString());
+    this.currentEffects.push(effect);
     this.mutateInBackground((state) => addDeliveryEffect(state, deliveryId, effect));
   }
 
-  /** 当前这批事件里是否已经做过同样的动作（同一条通知、同标题的新事项）。 */
+  /**
+   * 处理事件期间，有副作用的工具执行前先过这道闸：
+   * 同一批里已经做过完全相同的动作直接拦下；重发时，派子任务、给线程发消息、MCP 写操作
+   * 只要这批之前做过同类动作，就要求在内容里写明 [确认新操作] 才放行。
+   */
+  checkToolCall(toolName: string, input: Record<string, unknown>): { block: boolean; reason?: string } {
+    if (!this.currentDeliveryId || !isEffectTool(toolName) || toolName === "steward_item") return { block: false };
+    const key = effectKey(toolName, input);
+    const same = this.currentEffects.find((effect) => effect.tool === toolName && effect.key === key);
+    if (same) {
+      return {
+        block: true,
+        reason: `这批事件里已经做过完全相同的操作：${same.summary}。不要重复，接着处理没做完的，最后调用 steward_ack。`,
+      };
+    }
+    const nonIdempotent = toolName === "create_child_thread" || toolName === "send_message_to_thread" || toolName.startsWith("mcp__");
+    const sameKind = this.currentEffects.filter((effect) => effect.tool === toolName);
+    if (this.currentAttempt > 1 && nonIdempotent && sameKind.length > 0 && !JSON.stringify(input).includes(CONFIRM_NEW_ACTION)) {
+      return {
+        block: true,
+        reason: [
+          "这批事件是重发，之前已经做过同类操作：",
+          ...sameKind.map((effect) => `- ${effect.summary}`),
+          `如果这次确实是另一件不同的事，在内容开头写上 ${CONFIRM_NEW_ACTION} 再调用；否则不要重复。`,
+        ].join("\n"),
+      };
+    }
+    return { block: false };
+  }
+
+  /** 当前这批事件里是否已经做过同样的动作（同一条通知）。 */
   isDuplicateEffect(tool: string, key: string): boolean {
-    const deliveryId = this.currentDeliveryId;
-    if (!deliveryId) return false;
-    return (this.state.deliveries?.[deliveryId]?.effects ?? []).some(
-      (effect) => effect.tool === tool && effect.key === key.trim(),
-    );
+    if (!this.currentDeliveryId) return false;
+    return this.currentEffects.some((effect) => effect.tool === tool && effect.key === key.trim());
   }
 
   recordNotify(message: string): void {
@@ -798,13 +842,20 @@ export class StewardOwner {
       // 送过几次和上次做过的动作都从落盘的记录里取，重启后也不丢。
       const previous = this.state.deliveries?.[firstId];
       const attempt = (previous?.attempts ?? 0) + 1;
-      await this.mutate((state) => ({
-        ...state,
-        deliveries: {
-          ...state.deliveries,
-          [firstId]: { attempts: attempt, effects: state.deliveries?.[firstId]?.effects ?? [] },
-        },
-      }));
+      try {
+        await this.mutate((state) => ({
+          ...state,
+          deliveries: {
+            ...state.deliveries,
+            [firstId]: { attempts: attempt, effects: state.deliveries?.[firstId]?.effects ?? [] },
+          },
+        }));
+      } catch (error) {
+        // 记不下第几次就先不送，按失败退避再试，不能卡住也不能每秒重试。
+        console.error("[steward] 投递记录落盘失败", error);
+        next = { delayMs: this.failureBackoff() };
+        return;
+      }
       const batchId = `${firstId.slice(0, 8)}-${attempt}`;
       const text = formatStewardEvents(
         events,
@@ -816,6 +867,8 @@ export class StewardOwner {
       this.inFlightIds = ids;
       this.currentBatchId = batchId;
       this.currentDeliveryId = firstId;
+      this.currentAttempt = attempt;
+      this.currentEffects = [...(previous?.effects ?? [])];
       this.batchAcked = false;
       const kinds = events.map((event) => event.kind);
 
@@ -830,6 +883,8 @@ export class StewardOwner {
       } finally {
         this.currentBatchId = undefined;
         this.currentDeliveryId = undefined;
+        this.currentAttempt = 0;
+        this.currentEffects = [];
       }
 
       // 只有总管调用了 steward_ack 才算处理完，和这一轮怎么结束无关（截断后恢复、扩展让它继续跑都不影响）。
@@ -853,14 +908,16 @@ export class StewardOwner {
             };
           });
           void this.ledger.appendEvent("events_delivered", { kinds, acked: this.batchAcked }).catch(() => undefined);
+          // 这一批之外还有（分批剩下的，或送的过程中新来的），紧接着送。
+          if (this.pending.length > 0) next = { delayMs: 1_000 };
         } catch (error) {
+          // 已处理完但出队没写进磁盘：这批还在队列里，按退避再试（会以重发形式送达，执行记录会挡住重复动作）。
           console.error("[steward] 出队落盘失败", error);
+          next = { delayMs: this.failureBackoff() };
         } finally {
           // 出队写盘之后才放开：这之前队列溢出也不会把它们当成丢弃。
           this.inFlightIds = new Set();
         }
-        // 这一批之外还有（分批剩下的，或送的过程中新来的），紧接着送。
-        if (this.pending.length > 0) next = { delayMs: 1_000 };
         return;
       }
       this.inFlightIds = new Set();
@@ -884,9 +941,7 @@ export class StewardOwner {
         this.notifiedGiveUp = true;
         this.notifier?.(steward, STEWARD_SESSION_TITLE, "总管连续多次处理失败，事件还在排队，请打开看看。");
       }
-      const delayMs = Math.min(MAX_RETRY_DELAY_MS, RETRY_BASE_MS * 2 ** (this.deliveryFailures - 1));
-      this.retryNotBefore = Date.now() + delayMs;
-      next = { delayMs };
+      next = { delayMs: this.retryDelay() };
     } finally {
       this.flushing = false;
       this.inFlightIds = new Set();
@@ -898,6 +953,18 @@ export class StewardOwner {
       this.flushRequested = false;
       if (next) this.scheduleFlush(next.delayMs);
     }
+  }
+
+  /** 记一次失败并返回下次重试的等待时间。 */
+  private failureBackoff(): number {
+    this.deliveryFailures += 1;
+    return this.retryDelay();
+  }
+
+  private retryDelay(): number {
+    const delayMs = Math.min(MAX_RETRY_DELAY_MS, RETRY_BASE_MS * 2 ** (Math.max(1, this.deliveryFailures) - 1));
+    this.retryNotBefore = Date.now() + delayMs;
+    return delayMs;
   }
 
   private async sendToSteward(steward: SessionRef, text: string): Promise<SessionRunOutcome> {
@@ -1107,30 +1174,61 @@ function isEffectTool(toolName: string): boolean {
   return EFFECT_TOOLS.has(toolName) || (toolName.startsWith("mcp__") && /write|send|create|delete/i.test(toolName));
 }
 
+const CONFIRM_NEW_ACTION = "[确认新操作]";
+
+/** 判断“完全相同的动作”用的键：只看决定这次动作做什么的那几个参数。 */
+function effectKey(toolName: string, input: Record<string, unknown>): string {
+  const text = (value: unknown) => (typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "");
+  switch (toolName) {
+    case "notify_user":
+      return text(input.message);
+    case "steward_item":
+      return input.id ? `id:${text(input.id)}` : text(input.title);
+    case "create_child_thread":
+      return text(input.prompt);
+    case "send_message_to_thread":
+      return `${text(input.thread_id)}\n${text(input.message)}`;
+    case "stop_thread":
+      return text(input.thread_id);
+    case "archive_child_threads":
+      return Array.isArray(input.thread_ids) ? [...input.thread_ids].map(String).sort().join(",") : "";
+    default:
+      return JSON.stringify(input, Object.keys(input).sort());
+  }
+}
+
 function describeEffect(
   toolName: string,
   input: Record<string, unknown>,
   resultText: string,
+  details: unknown,
   at: string,
-): StewardDeliveryEffect | undefined {
+): StewardDeliveryEffect {
   const clip = (value: unknown) => {
     const text = typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
     return text.length > 80 ? `${text.slice(0, 80)}…` : text;
   };
   const firstLine = clip(resultText.split("\n", 1)[0]);
+  const key = effectKey(toolName, input);
   switch (toolName) {
     case "notify_user":
-      return { tool: toolName, key: String(input.message ?? "").trim(), summary: `已发通知：${clip(input.message)}`, at };
-    case "steward_item":
-      return input.id
-        ? { tool: toolName, summary: `已更新事项 ${String(input.id)}：${firstLine}`, at }
-        : { tool: toolName, key: String(input.title ?? "").trim(), summary: firstLine || `已新建事项：${clip(input.title)}`, at };
+      return { tool: toolName, key, summary: `已发通知：${clip(input.message)}`, at };
+    case "steward_item": {
+      const item = (details as { item?: { id?: string }; created?: boolean } | undefined) ?? {};
+      return {
+        tool: toolName,
+        key,
+        ...(item.created && item.item?.id ? { itemId: item.item.id } : {}),
+        summary: firstLine || `已${input.id ? "更新" : "新建"}事项：${clip(input.title ?? input.id)}`,
+        at,
+      };
+    }
     case "create_child_thread":
-      return { tool: toolName, summary: `已派子任务：${clip(input.prompt)}（${firstLine}）`, at };
+      return { tool: toolName, key, summary: `已派子任务：${clip(input.prompt)}（${firstLine}）`, at };
     case "send_message_to_thread":
-      return { tool: toolName, summary: `已给线程 ${String(input.thread_id ?? "")} 发消息：${clip(input.message)}`, at };
+      return { tool: toolName, key, summary: `已给线程 ${String(input.thread_id ?? "")} 发消息：${clip(input.message)}`, at };
     default:
-      return { tool: toolName, summary: `已执行 ${toolName}：${firstLine}`, at };
+      return { tool: toolName, key, summary: `已执行 ${toolName}：${firstLine}`, at };
   }
 }
 
@@ -1140,7 +1238,7 @@ function addDeliveryEffect(state: StewardState, deliveryId: string, effect: Stew
     ...state,
     deliveries: {
       ...state.deliveries,
-      [deliveryId]: { ...current, effects: [...current.effects, effect].slice(-50) },
+      [deliveryId]: { ...current, effects: [...current.effects, effect].slice(-200) },
     },
   };
 }

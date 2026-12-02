@@ -55,7 +55,15 @@ export interface StewardRuntimeBridge {
   /** 总管声明一批 [总管事件] 已处理完；主进程据此出队，不再靠回复的结束方式推断。 */
   ackBatch(batchId: string): AgentToolResult<unknown>;
   /** 总管执行完一个工具：处理事件期间有副作用的动作记进这批的执行记录。 */
-  recordToolEffect(toolName: string, input: Record<string, unknown>, resultText: string, isError: boolean): void;
+  recordToolEffect(
+    toolName: string,
+    input: Record<string, unknown>,
+    resultText: string,
+    isError: boolean,
+    details?: unknown,
+  ): void;
+  /** 总管执行有副作用的工具前的重复检查；返回 block 时这次调用不执行。 */
+  checkToolCall(toolName: string, input: Record<string, unknown>): { block: boolean; reason?: string };
 }
 
 function textResult(text: string, details: unknown = {}): AgentToolResult<unknown> {
@@ -232,8 +240,16 @@ export function createStewardRuntimeExtension(bridge: StewardRuntimeBridge): Ext
       const text = event.content
         .flatMap((part) => (part.type === "text" ? [part.text] : []))
         .join("\n");
-      bridge.recordToolEffect(toolName, event.input, text, event.isError);
+      bridge.recordToolEffect(toolName, event.input, text, event.isError, (event as { details?: unknown }).details);
       return undefined;
+    });
+
+    // 处理事件期间的重复动作在执行前就挡下（同一批里完全相同的动作，或重发时未声明的同类新动作）。
+    pi.on("tool_call", (event, ctx) => {
+      if (!bridge.isStewardSession(ctx)) return undefined;
+      const toolName = (event as { toolName?: string }).toolName ?? "";
+      const verdict = bridge.checkToolCall(toolName, event.input as Record<string, unknown>);
+      return verdict.block ? { block: true, reason: verdict.reason ?? "重复操作已拦下。" } : undefined;
     });
 
     // 总管线程由主进程在创建后才登记，session_start 时可能还认不出来，所以每轮开始前再对一次。

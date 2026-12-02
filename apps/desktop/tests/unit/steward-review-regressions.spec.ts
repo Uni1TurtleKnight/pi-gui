@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sweepDingTalk, type DwsRunner } from "../../electron/steward/steward-dingtalk";
 import { StewardOwner } from "../../electron/steward/steward-owner";
+import { createStewardRuntimeExtension } from "../../electron/steward/steward-runtime";
 import { stewardVisibleTimeline } from "../../src/features/steward/steward-timeline";
 
 /** 第二轮 Codex 审查复现的问题；这里断言修复后的行为。 */
@@ -613,8 +614,8 @@ test("effects done before a stop are persisted, listed on resend, and duplicates
   let notified = 0;
   first.raw.host.sendHiddenMessage = async () => {
     // 总管处理到一半：建了事项、发了通知，然后被停掉，没来得及确认。
-    await first.owner.upsertItemToolResult({ title: "跟进退款" });
-    first.owner.recordToolEffect("steward_item", { title: "跟进退款" }, "已新建：W-0001 [open] 跟进退款", false);
+    const created: any = await first.owner.upsertItemToolResult({ title: "跟进退款" });
+    first.owner.recordToolEffect("steward_item", { title: "跟进退款" }, "已新建：W-0001 [open] 跟进退款", false, created.details);
     if (!first.owner.isDuplicateEffect("notify_user", "退款要处理")) notified += 1;
     first.owner.recordToolEffect("notify_user", { message: "退款要处理" }, "已通知。", false);
     await first.owner.whenSettled();
@@ -666,4 +667,142 @@ test("new events during a failure backoff do not pull the retry earlier", async 
   await t.raw.flush(); // 新事件的定时到了，但退避还没到点
   expect(calls).toBe(1);
   t.owner.stop();
+});
+
+/* ── 第三次终审问题 ───────────────────────────────────── */
+
+/** 在一次投递期间执行 body（模拟总管处理这批事件时调用工具），返回这一轮报告的结果。 */
+async function duringDelivery(t: any, body: (batchId: string) => Promise<string>) {
+  t.raw.host.sendHiddenMessage = async (_: unknown, text: string) => body(/#([\w-]+)/.exec(text)![1]!);
+  t.raw.retryNotBefore = 0;
+  await t.raw.flush();
+}
+
+test("a resend blocks repeating a child task; a genuinely new one needs the explicit marker", async () => {
+  const t = await setup();
+  await t.raw.enqueue({ kind: "notice", text: "派个任务查退款" });
+  // 第一次：派了子任务，还没确认就被停掉。
+  await duringDelivery(t, async () => {
+    expect(t.owner.checkToolCall("create_child_thread", { prompt: "查退款对账" }).block).toBe(false);
+    t.owner.recordToolEffect("create_child_thread", { prompt: "查退款对账" }, "Created child thread", false);
+    return "stopped";
+  });
+  // 第二次（重发）：完全相同的拦下，不同的也要先声明，声明了才放行。
+  const verdicts: any[] = [];
+  await duringDelivery(t, async (batchId) => {
+    verdicts.push(t.owner.checkToolCall("create_child_thread", { prompt: "查退款对账" }));
+    verdicts.push(t.owner.checkToolCall("create_child_thread", { prompt: "换个说法：核对退款差异" }));
+    verdicts.push(t.owner.checkToolCall("create_child_thread", { prompt: "[确认新操作] 另查发票" }));
+    t.owner.ackBatchToolResult(batchId);
+    return "completed";
+  });
+  expect(verdicts.map((v) => v.block)).toEqual([true, true, false]);
+  expect(verdicts[0].reason).toContain("完全相同");
+  expect(verdicts[1].reason).toContain("[确认新操作]");
+  expect(t.owner.pending).toEqual([]);
+  t.owner.stop();
+});
+
+test("an identical action twice in one delivery is blocked right away, before the record is saved", async () => {
+  const t = await setup();
+  await t.raw.enqueue({ kind: "notice", text: "x" });
+  let second: any;
+  await duringDelivery(t, async (batchId) => {
+    t.owner.recordToolEffect("notify_user", { message: "退款要处理" }, "已通知。", false);
+    // 不等落盘，紧接着第二次调用。
+    second = t.owner.checkToolCall("notify_user", { message: "退款要处理" });
+    t.owner.ackBatchToolResult(batchId);
+    return "completed";
+  });
+  expect(second.block).toBe(true);
+  t.owner.stop();
+});
+
+test("same-title dedupe returns the item this delivery created, never an older unrelated one", async () => {
+  const t = await setup();
+  await t.owner.upsertItemToolResult({ title: "跟进" }); // 很早以前的同名事项 W-0001
+  await t.raw.enqueue({ kind: "notice", text: "x" });
+  let again: any;
+  let created: any;
+  await duringDelivery(t, async (batchId) => {
+    created = await t.owner.upsertItemToolResult({ title: "跟进" });
+    t.owner.recordToolEffect("steward_item", { title: "跟进" }, "已新建", false, created.details);
+    again = await t.owner.upsertItemToolResult({ title: "跟进" });
+    t.owner.ackBatchToolResult(batchId);
+    return "completed";
+  });
+  expect(created.details.item.id).toBe("W-0002");
+  expect(again.details).toMatchObject({ duplicate: true });
+  expect(again.details.item.id).toBe("W-0002");
+  t.owner.stop();
+});
+
+test("a tool that reports a business error is not recorded as done", async () => {
+  const t = await setup();
+  await t.raw.enqueue({ kind: "notice", text: "x" });
+  let verdict: any;
+  await duringDelivery(t, async (batchId) => {
+    t.owner.recordToolEffect("notify_user", { message: "m" }, "失败", false, { error: true });
+    verdict = t.owner.checkToolCall("notify_user", { message: "m" });
+    t.owner.ackBatchToolResult(batchId);
+    return "completed";
+  });
+  expect(verdict.block).toBe(false);
+  t.owner.stop();
+});
+
+test("outside an event delivery nothing is recorded or blocked", async () => {
+  const t = await setup();
+  t.owner.recordToolEffect("notify_user", { message: "m" }, "已通知。", false);
+  expect(t.owner.checkToolCall("notify_user", { message: "m" }).block).toBe(false);
+  expect(t.owner.snapshotState().deliveries ?? {}).toEqual({});
+  t.owner.stop();
+});
+
+test("failing to save the attempt count backs off instead of sticking or spinning", async () => {
+  const t = await setup();
+  const scheduled: number[] = [];
+  t.raw.scheduleFlush = (ms: number) => scheduled.push(ms);
+  await t.raw.enqueue({ kind: "notice", text: "x" });
+  let sends = 0;
+  t.raw.host.sendHiddenMessage = async () => {
+    sends += 1;
+    return "completed";
+  };
+  const save = t.raw.ledger.save.bind(t.raw.ledger);
+  t.raw.ledger.save = async () => {
+    throw new Error("disk full");
+  };
+  await t.raw.flush();
+  t.raw.ledger.save = save;
+  expect(sends).toBe(0);
+  expect(scheduled.at(-1)).toBe(60_000);
+  expect(t.owner.pending).toHaveLength(1);
+  t.owner.stop();
+});
+
+test("the extension's tool_call hook blocks in the steward thread only and forwards result details", async () => {
+  const handlers = new Map<string, (event: any, ctx: any) => any>();
+  const recorded: any[] = [];
+  const pi: any = {
+    registerTool: () => {},
+    on: (name: string, handler: any) => handlers.set(name, handler),
+    getActiveTools: () => [],
+    setActiveTools: () => {},
+  };
+  let steward = true;
+  createStewardRuntimeExtension({
+    isStewardSession: () => steward,
+    checkToolCall: (tool: string) => ({ block: tool === "create_child_thread", reason: "dup" }),
+    recordToolEffect: (...args: unknown[]) => recorded.push(args),
+  } as any)(pi);
+  const call = { toolName: "create_child_thread", input: { prompt: "p" } };
+  expect(handlers.get("tool_call")!(call, {})).toEqual({ block: true, reason: "dup" });
+  handlers.get("tool_result")!(
+    { toolName: "steward_item", input: {}, content: [{ type: "text", text: "x" }], isError: false, details: { error: true } },
+    {},
+  );
+  expect(recorded[0][4]).toEqual({ error: true });
+  steward = false;
+  expect(handlers.get("tool_call")!(call, {})).toBeUndefined();
 });

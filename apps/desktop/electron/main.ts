@@ -231,8 +231,9 @@ function createStoreBackedStewardRuntimeBridge(): StewardRuntimeBridge {
     upsertItem: (input) => store.steward.upsertItemToolResult(input),
     stopThread: (_ctx, threadId) => store.steward.stopThreadToolResult(threadId),
     ackBatch: (batchId) => store.steward.ackBatchToolResult(batchId),
-    recordToolEffect: (toolName, input, resultText, isError) =>
-      store.steward.recordToolEffect(toolName, input, resultText, isError),
+    recordToolEffect: (toolName, input, resultText, isError, details) =>
+      store.steward.recordToolEffect(toolName, input, resultText, isError, details),
+    checkToolCall: (toolName, input) => store.steward.checkToolCall(toolName, input),
     notifyUser: async (ctx, message) => {
       const sessionRef = sessionRefFromExtensionContext(ctx);
       // 同一批事件重发时，已经发过的同一条通知不再弹第二次。

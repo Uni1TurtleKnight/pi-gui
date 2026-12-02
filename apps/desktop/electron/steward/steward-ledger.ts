@@ -91,8 +91,10 @@ export interface StewardState {
 export interface StewardDeliveryEffect {
   readonly tool: string;
   readonly summary: string;
-  /** 用于代码层去重的键：通知正文、新建事项的标题。 */
+  /** 判断“完全相同的动作”用的键（通知正文、事项标题、子任务内容等）。 */
   readonly key?: string;
+  /** steward_item 新建时实际建出的事项编号，去重时只返回这一条。 */
+  readonly itemId?: string;
   readonly at: string;
 }
 
