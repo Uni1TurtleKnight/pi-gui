@@ -4004,11 +4004,11 @@ function toDriverEvents(
 
 /** A turn (or the steps before it), a compaction or an extension command is running. */
 /**
- * The outcome of the run a hidden message started: the newest copy of that message (callers make
- * the text unique), then the last assistant reply after it. A steer can put a user message
- * between a tool call and the final answer of the same run, so a user message does not end the
- * scan; the send resolves when that run ends, so later replies belong to it. The thread's own last
- * outcome would report an earlier turn when this one was stopped before replying.
+ * The outcome of the turn a hidden message started: the newest copy of that message (callers make
+ * the text unique), then the first reply after it that ends a turn. A tool-call reply does not end
+ * one, so a steer landing between a tool call and the final answer still reads that answer; a
+ * follow-up the user queued runs as a later turn and cannot change this one's outcome. The
+ * thread's own last outcome would instead report whatever ran last.
  */
 function hiddenMessageOutcome(
   messages: readonly unknown[],
@@ -4023,20 +4023,18 @@ function hiddenMessageOutcome(
     }
   }
   if (index < 0) return "incomplete";
-  let outcome: SessionRunOutcome = "incomplete";
   for (let i = index + 1; i < messages.length; i++) {
     const message = messages[i] as { role?: string; stopReason?: string };
-    if (message?.role !== "assistant") continue;
-    outcome =
-      message.stopReason === "stop"
-        ? "completed"
-        : message.stopReason === "aborted"
-          ? "stopped"
-          : message.stopReason === "error"
-            ? "failed"
-            : "incomplete";
+    if (message?.role !== "assistant" || message.stopReason === "toolUse") continue;
+    return message.stopReason === "stop"
+      ? "completed"
+      : message.stopReason === "aborted"
+        ? "stopped"
+        : message.stopReason === "error"
+          ? "failed"
+          : "incomplete";
   }
-  return outcome;
+  return "incomplete";
 }
 
 function isRecordBusy(record: ManagedSessionRecord): boolean {

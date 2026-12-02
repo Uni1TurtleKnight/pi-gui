@@ -235,3 +235,47 @@ test("a steer between a tool call and the final answer still counts the hidden r
   const roles = session().messages.map((message) => message.role);
   assert.ok(roles.indexOf("user") > roles.indexOf("custom"), "the steer landed inside the hidden run");
 });
+
+test("a follow-up queued behind a completed hidden turn cannot change its outcome", async (t) => {
+  let calls = 0;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  const { driver, ref, session } = await fixture(t, (model) => {
+    calls += 1;
+    if (calls === 1) return reply(model, "[静默]", gate);
+    // 你排队的那一轮出错，和总管已经完成的那一轮无关。
+    const stream = createAssistantMessageEventStream();
+    const failed: AssistantMessage = {
+      role: "assistant",
+      content: [],
+      api: model.api,
+      provider: model.provider,
+      model: model.id,
+      usage: {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: "error",
+      errorMessage: "synthetic error",
+      timestamp: Date.now(),
+    };
+    queueMicrotask(() => {
+      stream.push({ type: "start", partial: failed });
+      stream.push({ type: "error", reason: "error", error: failed });
+    });
+    return stream;
+  });
+  const outcome = driver.sendHiddenMessage(ref, { customType: "pi-gui.steward-event", text: "HIDDEN_EVENT #2" });
+  while (!session().isStreaming) await new Promise((resolve) => setImmediate(resolve));
+  await driver.sendUserMessage(ref, { text: "queued after", deliverAs: "followUp" });
+  release();
+  assert.equal(await outcome, "completed");
+  const stops = session().messages.flatMap((message) =>
+    message.role === "assistant" ? [message.stopReason] : [],
+  );
+  assert.deepEqual(stops, ["stop", "error"], "the follow-up ran and failed after the hidden turn");
+});
