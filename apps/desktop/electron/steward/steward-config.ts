@@ -38,7 +38,7 @@ export const DEFAULT_STEWARD_CONFIG: StewardConfig = {
   digestGraceMinutes: 120,
   dingtalk: {
     enabled: true,
-    sweepMinutes: 30,
+    sweepMinutes: 15,
     workHours: [9, 21],
     workdaysOnly: true,
     maxLookbackHours: 24,
