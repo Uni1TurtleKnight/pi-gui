@@ -158,6 +158,7 @@ import {
   type ScheduledTaskOwner,
 } from "../scheduled-tasks/app-store-scheduled-tasks";
 import { earliestScheduledWakeAt } from "../scheduled-tasks/scheduled-task-schedule";
+import { StewardOwner } from "../steward/steward-owner";
 import {
   readScheduledTasksFile,
   writeScheduledTasksFile,
@@ -295,6 +296,8 @@ export class DesktopAppStore {
   private readonly workspaceOwner: WorkspaceOwner;
   private readonly orchestrationOwner: OrchestrationOwner;
   private readonly scheduledTaskOwner: ScheduledTaskOwner;
+  /** 总管：账本、钉钉巡检和事件投递；由 main 在非测试模式下启动。 */
+  readonly steward: StewardOwner;
   /** App-wide: built-in pi-gui extensions the user switched off in Settings. */
   private readonly disabledBuiltinExtensions = new Set<string>();
   /** Flag values last chosen in New thread, by root workspace: the next thread's defaults. */
@@ -585,6 +588,52 @@ export class DesktopAppStore {
       transcriptFor: (sessionRef) =>
         this.sessionState.transcriptCache.get(sessionKey(sessionRef)) ?? [],
     });
+
+    this.steward = new StewardOwner(
+      {
+        driver: this.driver,
+        initialize: () => this.initialize(),
+        workspaces: () => this.state.workspaces,
+        addWorkspace: (workspacePath) => this.workspaceOwner.addWorkspace(workspacePath),
+        workspaceRefFromState: (workspaceId) => this.workspaceRefFromState(workspaceId),
+        sessionFromState: (sessionRef) => this.sessionFromState(sessionRef),
+        buildCreateSessionOptions: (workspaceId) => this.buildCreateSessionOptions(workspaceId),
+        seedSession: (snapshot) => {
+          const key = sessionKey(snapshot.ref);
+          this.sessionState.transcriptCache.set(key, []);
+          this.sessionState.loadedTranscriptKeys.add(key);
+          this.updateSessionConfig(snapshot.ref, snapshot.config);
+        },
+        ensureSessionSubscription: (sessionRef) => this.ensureSessionSubscription(sessionRef),
+        refreshState: (refreshOptions) => this.refreshState(refreshOptions),
+        setSessionPinned: (sessionRef, pinned) => this.setSessionPinned(sessionRef, pinned),
+        selectSession: (sessionRef) => this.selectSession(sessionRef),
+        deliverBackgroundInstruction: (sessionRef, text) =>
+          this.conversationOwner.deliverBackgroundInstruction(sessionRef, text, {
+            rollbackOnError: true,
+          }),
+        cancelCurrentRun: (sessionRef) => this.cancelCurrentRun(sessionRef),
+        subscribeToSessionEvents: (listener) => this.subscribeToSessionEvents(listener),
+        resolveThreadRef: (threadId) => this.resolveThreadRef(threadId),
+      },
+      { dataDir: join(options.userDataDir, "steward") },
+    );
+  }
+
+  /** 按 session id、`workspaceId:sessionId` 或子线程 id 找到会话。 */
+  private resolveThreadRef(threadId: string): SessionRef | undefined {
+    const id = threadId.trim();
+    for (const workspace of this.state.workspaces) {
+      for (const session of workspace.sessions) {
+        if (session.id === id || `${workspace.id}:${session.id}` === id) {
+          return { workspaceId: workspace.id, sessionId: session.id };
+        }
+      }
+    }
+    const child = this.state.orchestrationChildren.find((entry) => entry.id === id);
+    return child?.childSessionId
+      ? { workspaceId: child.childWorkspaceId, sessionId: child.childSessionId }
+      : undefined;
   }
 
   /* ── Lifecycle ──────────────────────────────────────────── */

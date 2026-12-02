@@ -29,6 +29,8 @@ export class NotificationManager {
     private readonly getWindow: () => BrowserWindow | null,
     private readonly notificationPermissionService: NotificationPermissionService,
     private readonly selectSessionInWindow?: (sessionRef: SessionRef) => Promise<void>,
+    /** 总管线程的回合大多是后台记账，只靠它自己调用 notify_user 提醒，不发"已完成"通知。 */
+    private readonly suppressRunCompletion?: (sessionRef: SessionRef) => boolean,
   ) {}
 
   start(): () => void {
@@ -210,6 +212,9 @@ export class NotificationManager {
     if (event.type === "runCompleted" && preferences && !preferences.backgroundCompletion) {
       return false;
     }
+    if (event.type === "runCompleted" && this.suppressRunCompletion?.(event.sessionRef)) {
+      return false;
+    }
     if (event.type === "runFailed" && preferences && !preferences.backgroundFailure) {
       return false;
     }
@@ -309,6 +314,13 @@ export class NotificationManager {
       return;
     }
     this.backgroundCandidateSessions.push(sessionRef);
+  }
+
+  /** 总管的提醒：直接发系统通知，点开进入总管线程；正在看总管时不打扰。 */
+  async notifyFromSteward(sessionRef: SessionRef, title: string, body: string): Promise<void> {
+    if (!Notification.isSupported()) return;
+    if (isSessionActivelyViewed(this.latestState, sessionRef, this.getWindow())) return;
+    await this.showNotification(sessionRef, title, body);
   }
 
   private async showNotification(

@@ -48,6 +48,10 @@ import {
   createScheduledTaskRuntimeTools,
   type ScheduledTaskRuntimeBridge,
 } from "./scheduled-tasks/scheduled-task-runtime";
+import {
+  createStewardRuntimeExtension,
+  type StewardRuntimeBridge,
+} from "./steward/steward-runtime";
 import { getChangedFiles, getFileDiff, stageFile } from "./platform/files/app-store-diff";
 import { listWorkspaceFiles, readWorkspaceFile } from "./platform/files/app-store-files";
 import { resolveExistingWorkspacePath } from "./platform/files/workspace-paths";
@@ -212,6 +216,35 @@ function createStoreBackedOrchestrationRuntimeBridge(): OrchestrationRuntimeBrid
       return store.sendMessageToThreadToolResult(sessionRefFromExtensionContext(ctx), input);
     },
   };
+}
+
+function createStoreBackedStewardRuntimeBridge(): StewardRuntimeBridge {
+  return {
+    isStewardSession: (ctx) => {
+      try {
+        return store.steward.isStewardSession(sessionRefFromExtensionContext(ctx));
+      } catch {
+        return false;
+      }
+    },
+    listItems: (input) => store.steward.listItemsToolResult(input),
+    upsertItem: (input) => store.steward.upsertItemToolResult(input),
+    stopThread: (_ctx, threadId) => store.steward.stopThreadToolResult(threadId),
+    notifyUser: async (ctx, message) => {
+      const sessionRef = sessionRefFromExtensionContext(ctx);
+      store.steward.recordNotify(message);
+      await notificationManager?.notifyFromSteward(sessionRef, "总管", message);
+    },
+  };
+}
+
+function openStewardInForegroundWindow(): void {
+  const window = windowOwner.foreground();
+  void runWindowScopedForWindow(window, () => store.steward.openSteward(), {
+    forceActiveWindow: true,
+  }).catch((error: unknown) => {
+    console.error("[main] openSteward failed", error);
+  });
 }
 
 function sessionRefFromExtensionContext(ctx: ExtensionContext): SessionRef {
@@ -878,6 +911,12 @@ function installApplicationMenu(): void {
             createAppWindow(windowOwner.foregroundView());
           },
         },
+        {
+          id: "steward.open",
+          label: "打开总管",
+          accelerator: "CommandOrControl+Shift+J",
+          click: () => openStewardInForegroundWindow(),
+        },
         { type: "separator" },
         {
           id: OPEN_FOLDER_MENU_ITEM_ID,
@@ -1062,6 +1101,12 @@ app
             }
           }),
         },
+        {
+          name: "pi-gui-steward",
+          displayName: "Steward",
+          description: "总管线程的账本、停止任务和通知工具（只在总管线程里启用）",
+          factory: createStewardRuntimeExtension(createStoreBackedStewardRuntimeBridge()),
+        },
       ],
     };
     store = new DesktopAppStore({
@@ -1162,8 +1207,15 @@ app
           forceActiveWindow: true,
         });
       },
+      (sessionRef) => store.steward.isStewardSession(sessionRef),
     );
     stopNotifications = notificationManager.start();
+    // 测试模式默认不启动总管；PI_APP_STEWARD=1 时在隔离副本里启用，用于真机验证。
+    if (!appTestMode || process.env.PI_APP_STEWARD === "1") {
+      void store.steward.start().catch((error: unknown) => {
+        console.error("[main] steward start failed", error);
+      });
+    }
     if (!isDev) {
       stopUpdateChecker = initUpdateChecker();
     }
@@ -1306,6 +1358,7 @@ app.on("window-all-closed", () => {
 });
 
 app.on("before-quit", (event) => {
+  store?.steward.stop();
   stopNotifications?.();
   stopNotifications = undefined;
   notificationManager = undefined;
