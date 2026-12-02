@@ -231,8 +231,12 @@ function createStoreBackedStewardRuntimeBridge(): StewardRuntimeBridge {
     upsertItem: (input) => store.steward.upsertItemToolResult(input),
     stopThread: (_ctx, threadId) => store.steward.stopThreadToolResult(threadId),
     ackBatch: (batchId) => store.steward.ackBatchToolResult(batchId),
+    recordToolEffect: (toolName, input, resultText, isError) =>
+      store.steward.recordToolEffect(toolName, input, resultText, isError),
     notifyUser: async (ctx, message) => {
       const sessionRef = sessionRefFromExtensionContext(ctx);
+      // 同一批事件重发时，已经发过的同一条通知不再弹第二次。
+      if (store.steward.isDuplicateEffect("notify_user", message)) return;
       store.steward.recordNotify(message);
       await notificationManager?.notifyFromSteward(sessionRef, "总管", message);
     },

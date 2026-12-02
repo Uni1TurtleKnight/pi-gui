@@ -42,6 +42,7 @@ import {
   takeDueWakes,
   updateThreadLinks,
   upsertItem,
+  type StewardDeliveryEffect,
   type StewardItem,
   type StewardPendingEvent,
   type StewardState,
@@ -136,11 +137,12 @@ export class StewardOwner {
   /** 你停掉送事件的那一轮后，只排了 30 分钟兜底；你一和总管说话就提前送。 */
   private waitingAfterStop = false;
   private flushDueAt = 0;
-  /** 正在投递的批次编号和总管是否已对它调用 steward_ack。 */
+  /** 正在投递的批次：编号（含第几次）、稳定的投递 id（首条事件 id），以及总管是否已 steward_ack。 */
   private currentBatchId: string | undefined;
+  private currentDeliveryId: string | undefined;
   private batchAcked = false;
-  /** 每批（按首条事件 id）送过几次，重发时让总管先核对，避免重复处理。 */
-  private readonly attempts = new Map<string, number>();
+  /** 失败退避期间最早可以再试的时间；新事件也不能让它提前。 */
+  private retryNotBefore = 0;
   /** flush 进行中又有人要求投递：结束后补一次，不让新事件的调度被吞掉。 */
   private flushRequested = false;
   /** 正在投递的事件 id；队列溢出时不丢它们，也不算进丢弃数。 */
@@ -309,6 +311,21 @@ export class StewardOwner {
 
   async upsertItemToolResult(input: StewardItemToolInput): Promise<AgentToolResult<unknown>> {
     await this.load();
+    // 重发的同一批事件里再新建同标题的事项，直接返回上次建的那条，不重复建。
+    if (!input.id && input.title && this.isDuplicateEffect("steward_item", input.title)) {
+      const existing = this.state.items.find((item) => item.title === input.title!.trim());
+      if (existing) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `这批事件之前已经建过：${formatItemLine(existing, (ref) => this.threadTitle(ref))}。要改它请带上 id。`,
+            },
+          ],
+          details: { item: existing, created: false, duplicate: true },
+        };
+      }
+    }
     try {
       if (this.disabledReason) throw new Error(`总管已停用：${this.disabledReason}`);
       const threads = [
@@ -390,10 +407,31 @@ export class StewardOwner {
       this.batchAcked = true;
       return { content: [{ type: "text", text: "已确认，这批事件不会再重发。" }], details: { batchId } };
     }
-    return {
-      content: [{ type: "text", text: "这个编号不是当前正在处理的那批（可能已经确认过），不需要再确认。" }],
-      details: { batchId, current: false },
-    };
+    const text = this.currentBatchId
+      ? `编号不对：当前正在处理的是 #${this.currentBatchId}，处理完请用这个编号确认。`
+      : "现在没有待确认的事件批次（可能已经确认过），不需要再确认。";
+    return { content: [{ type: "text", text }], details: { batchId, current: false, error: Boolean(this.currentBatchId) } };
+  }
+
+  /**
+   * 处理事件期间总管执行的有副作用的动作记进这批的执行记录（落盘），
+   * 重发时列给总管看，并用于挡掉重复通知、重复建事项。只读的工具不记。
+   */
+  recordToolEffect(toolName: string, input: Record<string, unknown>, resultText: string, isError: boolean): void {
+    const deliveryId = this.currentDeliveryId;
+    if (!deliveryId || isError || !isEffectTool(toolName)) return;
+    const effect = describeEffect(toolName, input, resultText, this.now().toISOString());
+    if (!effect) return;
+    this.mutateInBackground((state) => addDeliveryEffect(state, deliveryId, effect));
+  }
+
+  /** 当前这批事件里是否已经做过同样的动作（同一条通知、同标题的新事项）。 */
+  isDuplicateEffect(tool: string, key: string): boolean {
+    const deliveryId = this.currentDeliveryId;
+    if (!deliveryId) return false;
+    return (this.state.deliveries?.[deliveryId]?.effects ?? []).some(
+      (effect) => effect.tool === tool && effect.key === key.trim(),
+    );
   }
 
   recordNotify(message: string): void {
@@ -735,6 +773,11 @@ export class StewardOwner {
       await this.mutateTail;
       const steward = this.liveStewardSession();
       if (!steward || this.pending.length === 0) return;
+      if (Date.now() < this.retryNotBefore) {
+        // 失败退避还没到点：新事件也不能让它提前。
+        next = { delayMs: this.retryNotBefore - Date.now() };
+        return;
+      }
       if (this.host.sessionFromState(steward)?.status === "running") {
         // 总管正在跑（你在和它对话）：等它这一轮结束（runCompleted 会再触发），兜底定时再看。
         next = { delayMs: BUSY_RETRY_MS };
@@ -752,12 +795,27 @@ export class StewardOwner {
       }
       const ids = new Set(batch.map((entry) => entry.id));
       const firstId = batch[0]!.id;
-      const attempt = (this.attempts.get(firstId) ?? 0) + 1;
-      this.attempts.set(firstId, attempt);
+      // 送过几次和上次做过的动作都从落盘的记录里取，重启后也不丢。
+      const previous = this.state.deliveries?.[firstId];
+      const attempt = (previous?.attempts ?? 0) + 1;
+      await this.mutate((state) => ({
+        ...state,
+        deliveries: {
+          ...state.deliveries,
+          [firstId]: { attempts: attempt, effects: state.deliveries?.[firstId]?.effects ?? [] },
+        },
+      }));
       const batchId = `${firstId.slice(0, 8)}-${attempt}`;
-      const text = formatStewardEvents(events, this.now(), batchId, attempt);
+      const text = formatStewardEvents(
+        events,
+        this.now(),
+        batchId,
+        attempt,
+        (previous?.effects ?? []).map((effect) => effect.summary),
+      );
       this.inFlightIds = ids;
       this.currentBatchId = batchId;
+      this.currentDeliveryId = firstId;
       this.batchAcked = false;
       const kinds = events.map((event) => event.kind);
 
@@ -771,20 +829,29 @@ export class StewardOwner {
         failure = error instanceof Error ? error.message : String(error);
       } finally {
         this.currentBatchId = undefined;
+        this.currentDeliveryId = undefined;
       }
 
-      // 总管调用了 steward_ack 就算处理完，和这一轮怎么结束无关（截断后恢复、扩展让它继续跑都不影响）；
-      // 它忘了确认但这一轮正常结束，也算送达。
-      if (this.batchAcked || outcome === "completed") {
+      // 只有总管调用了 steward_ack 才算处理完，和这一轮怎么结束无关（截断后恢复、扩展让它继续跑都不影响）。
+      // 正常结束但没确认（漏了、或被你插话后只回答了你）不算，留着重发，不悄悄丢掉。
+      if (outcome === "completed" && !this.batchAcked) {
+        outcome = "incomplete";
+        failure = "这一轮结束了但没有调用 steward_ack";
+      }
+      if (this.batchAcked) {
         this.deliveryFailures = 0;
         this.notifiedGiveUp = false;
-        this.attempts.delete(firstId);
+        this.retryNotBefore = 0;
         try {
-          await this.mutate((state) => ({
-            ...state,
-            pendingEvents: (state.pendingEvents ?? []).filter((entry) => !ids.has(entry.id)),
-            droppedEventCount: Math.max(0, (state.droppedEventCount ?? 0) - dropped),
-          }));
+          await this.mutate((state) => {
+            const { [firstId]: _done, ...deliveries } = state.deliveries ?? {};
+            return {
+              ...state,
+              pendingEvents: (state.pendingEvents ?? []).filter((entry) => !ids.has(entry.id)),
+              droppedEventCount: Math.max(0, (state.droppedEventCount ?? 0) - dropped),
+              deliveries,
+            };
+          });
           void this.ledger.appendEvent("events_delivered", { kinds, acked: this.batchAcked }).catch(() => undefined);
         } catch (error) {
           console.error("[steward] 出队落盘失败", error);
@@ -817,9 +884,9 @@ export class StewardOwner {
         this.notifiedGiveUp = true;
         this.notifier?.(steward, STEWARD_SESSION_TITLE, "总管连续多次处理失败，事件还在排队，请打开看看。");
       }
-      next = {
-        delayMs: Math.min(MAX_RETRY_DELAY_MS, RETRY_BASE_MS * 2 ** (this.deliveryFailures - 1)),
-      };
+      const delayMs = Math.min(MAX_RETRY_DELAY_MS, RETRY_BASE_MS * 2 ** (this.deliveryFailures - 1));
+      this.retryNotBefore = Date.now() + delayMs;
+      next = { delayMs };
     } finally {
       this.flushing = false;
       this.inFlightIds = new Set();
@@ -841,7 +908,9 @@ export class StewardOwner {
       await this.host.setSessionModel(steward, fallback.provider, fallback.modelId);
     }
     if (this.host.sendHiddenMessage) return this.host.sendHiddenMessage(steward, text);
+    // 没有隐藏通道（只在测试替身里）时没法拿到确认，按送达处理。
     await this.host.deliverBackgroundInstruction(steward, text);
+    this.batchAcked = true;
     return "completed";
   }
 
@@ -1011,10 +1080,68 @@ function appendPending(
       return false;
     });
   }
+  // 被挤掉的事件对应的投递记录一并清掉，账本不留孤儿。
+  const liveIds = new Set(pending.map((entry) => entry.id));
+  const deliveries = Object.fromEntries(
+    Object.entries(state.deliveries ?? {}).filter(([id]) => liveIds.has(id)),
+  );
   return {
     ...state,
     pendingEvents: pending,
     ...(droppedEventCount > 0 ? { droppedEventCount } : {}),
+    ...(state.deliveries ? { deliveries } : {}),
+  };
+}
+
+const EFFECT_TOOLS = new Set([
+  "steward_item",
+  "create_child_thread",
+  "send_message_to_thread",
+  "notify_user",
+  "stop_thread",
+  "archive_child_threads",
+]);
+
+/** 有副作用的工具：总管专用和线程编排工具，以及 MCP 的写操作（例如钉钉 write_execute）。 */
+function isEffectTool(toolName: string): boolean {
+  return EFFECT_TOOLS.has(toolName) || (toolName.startsWith("mcp__") && /write|send|create|delete/i.test(toolName));
+}
+
+function describeEffect(
+  toolName: string,
+  input: Record<string, unknown>,
+  resultText: string,
+  at: string,
+): StewardDeliveryEffect | undefined {
+  const clip = (value: unknown) => {
+    const text = typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
+    return text.length > 80 ? `${text.slice(0, 80)}…` : text;
+  };
+  const firstLine = clip(resultText.split("\n", 1)[0]);
+  switch (toolName) {
+    case "notify_user":
+      return { tool: toolName, key: String(input.message ?? "").trim(), summary: `已发通知：${clip(input.message)}`, at };
+    case "steward_item":
+      return input.id
+        ? { tool: toolName, summary: `已更新事项 ${String(input.id)}：${firstLine}`, at }
+        : { tool: toolName, key: String(input.title ?? "").trim(), summary: firstLine || `已新建事项：${clip(input.title)}`, at };
+    case "create_child_thread":
+      return { tool: toolName, summary: `已派子任务：${clip(input.prompt)}（${firstLine}）`, at };
+    case "send_message_to_thread":
+      return { tool: toolName, summary: `已给线程 ${String(input.thread_id ?? "")} 发消息：${clip(input.message)}`, at };
+    default:
+      return { tool: toolName, summary: `已执行 ${toolName}：${firstLine}`, at };
+  }
+}
+
+function addDeliveryEffect(state: StewardState, deliveryId: string, effect: StewardDeliveryEffect): StewardState {
+  const current = state.deliveries?.[deliveryId] ?? { attempts: 1, effects: [] };
+  return {
+    ...state,
+    deliveries: {
+      ...state.deliveries,
+      [deliveryId]: { ...current, effects: [...current.effects, effect].slice(-50) },
+    },
   };
 }
 

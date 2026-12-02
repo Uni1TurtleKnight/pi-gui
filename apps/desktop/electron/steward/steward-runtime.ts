@@ -54,6 +54,8 @@ export interface StewardRuntimeBridge {
   notifyUser(ctx: ExtensionContext, message: string): Promise<void>;
   /** 总管声明一批 [总管事件] 已处理完；主进程据此出队，不再靠回复的结束方式推断。 */
   ackBatch(batchId: string): AgentToolResult<unknown>;
+  /** 总管执行完一个工具：处理事件期间有副作用的动作记进这批的执行记录。 */
+  recordToolEffect(toolName: string, input: Record<string, unknown>, resultText: string, isError: boolean): void;
 }
 
 function textResult(text: string, details: unknown = {}): AgentToolResult<unknown> {
@@ -222,6 +224,17 @@ export function createStewardRuntimeTools(
 export function createStewardRuntimeExtension(bridge: StewardRuntimeBridge): ExtensionFactory {
   return (pi: ExtensionAPI) => {
     for (const tool of createStewardRuntimeTools(bridge)) pi.registerTool(tool);
+
+    // 处理事件期间做过的动作记下来，重发时告诉总管“上次已经做了什么”。嵌套在 codemode 里的调用也会经过这里。
+    pi.on("tool_result", (event, ctx) => {
+      if (!bridge.isStewardSession(ctx)) return undefined;
+      const toolName = (event as { toolName?: string }).toolName ?? "";
+      const text = event.content
+        .flatMap((part) => (part.type === "text" ? [part.text] : []))
+        .join("\n");
+      bridge.recordToolEffect(toolName, event.input, text, event.isError);
+      return undefined;
+    });
 
     // 总管线程由主进程在创建后才登记，session_start 时可能还认不出来，所以每轮开始前再对一次。
     pi.on("before_agent_start", (event, ctx) => {

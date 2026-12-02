@@ -274,7 +274,7 @@ test.describe("steward owner", () => {
   test("events go through the hidden channel when registered; child notices are logged", async () => {
     const { owner, delivered, dataDir } = await setup(() => new Date(2026, 11, 2, 23, 0));
     const hidden: string[] = [];
-    (owner as unknown as { host: { sendHiddenMessage: (ref: SessionRef, text: string) => Promise<string> } }).host.sendHiddenMessage = async (_ref, text) => { hidden.push(text); return "completed"; };
+    (owner as unknown as { host: { sendHiddenMessage: (ref: SessionRef, text: string) => Promise<string> } }).host.sendHiddenMessage = async (_ref, text) => { hidden.push(text); owner.ackBatchToolResult(/#([\w-]+)/.exec(text)![1]!); return "completed"; };
     owner.deliverInternalNotice('[Child thread completed] "查对账" (child-1)\nRead its result with read_thread("child-1").');
     await expect.poll(() => hidden.length).toBe(1);
     expect(delivered).toEqual([]);

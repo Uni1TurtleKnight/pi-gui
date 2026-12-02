@@ -109,6 +109,15 @@ function notice(raw: any, id = "QA"): Promise<void> {
   return raw.enqueue({ kind: "notice", text: id });
 }
 const cursor = (o: StewardOwner) => o.snapshotState().dingtalk.cursor;
+/** 假的隐藏发送：像总管那样处理完调用 steward_ack，再报告这一轮的结果。 */
+function acking(owner: any, outcome = "completed", onText?: (text: string) => void) {
+  return async (_ref: unknown, text: string) => {
+    onText?.(text);
+    owner.ackBatchToolResult(/#([\w-]+)/.exec(text)![1]!);
+    return outcome;
+  };
+}
+
 
 test("ledger closed transitions, reopening, duplicate links, nullable zoned dates", () => {
   const t = new Date(wednesday.getTime() + 1000);
@@ -271,7 +280,10 @@ test("failed delivery keeps the batch, backs off with a cap and notifies once", 
     throw Error("synthetic delivery fail");
   };
   await notice(t.raw);
-  for (let i = 0; i < 8; i++) await t.flush();
+  for (let i = 0; i < 8; i++) {
+    t.raw.retryNotBefore = 0; // 模拟退避到点
+    await t.flush();
+  }
   expect(calls).toBe(8);
   expect(t.delays.slice(1)).toEqual([60000, 120000, 240000, 480000, 960000, 1800000, 1800000, 1800000]);
   expect(t.raw.pending).toHaveLength(1);
@@ -297,13 +309,16 @@ test("only a completed turn dequeues; failed backs off, stopped waits for a trig
   const sent: string[] = [];
   t.host.sendHiddenMessage = async (_: unknown, text: string) => {
     sent.push(text);
-    return outcomes.shift();
+    const outcome = outcomes.shift();
+    if (outcome === "completed") t.owner.ackBatchToolResult(/#([\w-]+)/.exec(text)![1]!);
+    return outcome;
   };
   await notice(t.raw, "first");
   await t.flush();
   expect(t.raw.pending).toHaveLength(1);
   expect(t.delays.at(-1)).toBe(60000);
   const delaysBeforeStop = t.delays.length;
+  t.raw.retryNotBefore = 0;
   await t.flush();
   // 你按了停止：事件留着，不马上重来，只排 30 分钟兜底。
   expect(t.raw.pending).toHaveLength(1);

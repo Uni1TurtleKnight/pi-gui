@@ -7,6 +7,15 @@ import { StewardOwner } from "../../electron/steward/steward-owner";
 import { stewardVisibleTimeline } from "../../src/features/steward/steward-timeline";
 
 /** 第二轮 Codex 审查复现的问题；这里断言修复后的行为。 */
+/** 假的隐藏发送：像总管那样处理完调用 steward_ack，再报告这一轮的结果。 */
+function acking(owner: any, outcome = "completed", onText?: (text: string) => void) {
+  return async (_ref: unknown, text: string) => {
+    onText?.(text);
+    owner.ackBatchToolResult(/#([\w-]+)/.exec(text)![1]!);
+    return outcome;
+  };
+}
+
 
 const steward = { workspaceId: "hub", sessionId: "steward" };
 const child = { workspaceId: "work", sessionId: "child" };
@@ -241,6 +250,7 @@ test("two flushes never run a delivery at the same time", async () => {
     maxInFlight = Math.max(maxInFlight, inFlight);
     await gate;
     inFlight -= 1;
+    t.owner.ackBatchToolResult(t.raw.currentBatchId);
     return "completed";
   };
   await t.raw.enqueue({ kind: "notice", text: "x" });
@@ -343,10 +353,7 @@ test("watching an idle session starts the waiting clock, even if its completion 
 test("dropped events are counted across overflows and reported once delivered", async () => {
   const t = await setup();
   const sent: string[] = [];
-  t.raw.host.sendHiddenMessage = async (_: unknown, text: string) => {
-    sent.push(text);
-    return "completed";
-  };
+  t.raw.host.sendHiddenMessage = acking(t.owner, "completed", (text) => sent.push(text));
   for (let i = 0; i < 203; i++) await t.raw.enqueue({ kind: "notice", text: `n${i}` });
   expect(t.owner.pending).toHaveLength(200);
   expect(t.owner.snapshotState().droppedEventCount).toBe(3);
@@ -395,10 +402,7 @@ test("conversations not yet read in this window go first, so busy ones cannot st
 test("one delivery stays under the size budget; the rest follow right after", async () => {
   const t = await setup();
   const sizes: number[] = [];
-  t.raw.host.sendHiddenMessage = async (_: unknown, text: string) => {
-    sizes.push(text.length);
-    return "completed";
-  };
+  t.raw.host.sendHiddenMessage = acking(t.owner, "completed", (text) => sizes.push(text.length));
   const big = "x".repeat(25_000);
   for (let i = 0; i < 5; i++) await t.raw.enqueue({ kind: "notice", text: `${i}${big}` });
   let guard = 0;
@@ -443,6 +447,7 @@ test("events being delivered are never counted as dropped when the queue overflo
     "inflight1",
     "inflight2",
   ]);
+  t.owner.ackBatchToolResult(t.raw.currentBatchId);
   release("completed");
   await flushing;
   t.owner.stop();
@@ -468,10 +473,13 @@ test("a resent batch says so and carries a fresh id, so the steward can check be
   const texts: string[] = [];
   t.raw.host.sendHiddenMessage = async (_: unknown, text: string) => {
     texts.push(text);
-    return texts.length === 1 ? "failed" : "completed";
+    if (texts.length === 1) return "failed";
+    t.owner.ackBatchToolResult(/#([\w-]+)/.exec(text)![1]!);
+    return "completed";
   };
   await t.raw.enqueue({ kind: "notice", text: "x" });
   await t.raw.flush();
+  t.raw.retryNotBefore = 0;
   await t.raw.flush();
   expect(texts[0]).not.toContain("重发");
   expect(texts[1]).toContain("第 2 次重发");
@@ -562,5 +570,100 @@ test("a later fallback never pushes back an earlier scheduled delivery", async (
   expect(t.raw.flushDueAt).toBe(due);
   t.raw.scheduleFlush(1_000);
   expect(t.raw.flushDueAt).toBeLessThan(due);
+  t.owner.stop();
+});
+
+/* ── 第二次终审问题 ───────────────────────────────────── */
+
+test("a turn that ends normally without steward_ack keeps the batch and says so on resend", async () => {
+  const t = await setup();
+  const texts: string[] = [];
+  t.raw.host.sendHiddenMessage = async (_: unknown, text: string) => {
+    texts.push(text);
+    return "completed"; // 例如被插话后只回答了用户，没有处理事件
+  };
+  await t.raw.enqueue({ kind: "notice", text: "must not be lost" });
+  await t.raw.flush();
+  expect(t.owner.pending).toHaveLength(1);
+  t.raw.retryNotBefore = 0;
+  await t.raw.flush();
+  expect(texts[1]).toContain("第 2 次重发");
+  expect(t.owner.pending).toHaveLength(1);
+  t.owner.stop();
+});
+
+test("a wrong batch id gets an error naming the right one", async () => {
+  const t = await setup();
+  let reply: any;
+  t.raw.host.sendHiddenMessage = async (_: unknown, text: string) => {
+    reply = t.owner.ackBatchToolResult("deadbeef-1");
+    t.owner.ackBatchToolResult(/#([\w-]+)/.exec(text)![1]!);
+    return "completed";
+  };
+  await t.raw.enqueue({ kind: "notice", text: "x" });
+  await t.raw.flush();
+  expect(reply.details).toMatchObject({ current: false, error: true });
+  expect(reply.content[0].text).toContain("编号不对");
+  expect(t.owner.pending).toEqual([]);
+  t.owner.stop();
+});
+
+test("effects done before a stop are persisted, listed on resend, and duplicates are blocked — even after a restart", async () => {
+  const first = await setup();
+  let notified = 0;
+  first.raw.host.sendHiddenMessage = async () => {
+    // 总管处理到一半：建了事项、发了通知，然后被停掉，没来得及确认。
+    await first.owner.upsertItemToolResult({ title: "跟进退款" });
+    first.owner.recordToolEffect("steward_item", { title: "跟进退款" }, "已新建：W-0001 [open] 跟进退款", false);
+    if (!first.owner.isDuplicateEffect("notify_user", "退款要处理")) notified += 1;
+    first.owner.recordToolEffect("notify_user", { message: "退款要处理" }, "已通知。", false);
+    await first.owner.whenSettled();
+    return "stopped";
+  };
+  await first.raw.enqueue({ kind: "notice", text: "退款事件" });
+  await first.raw.flush();
+  expect(first.owner.pending).toHaveLength(1);
+  first.owner.stop();
+
+  // 重启后重发：记录还在，提示里列出已做过的动作，重复通知和重复建事项都被挡住。
+  const dir = first.raw.options.dataDir;
+  const host = first.raw.host;
+  const reopened: any = new StewardOwner(host, { dataDir: dir, now: () => new Date("2026-12-02T12:30:00Z") });
+  await reopened.start();
+  reopened.scheduleFlush = () => {};
+  let resent = "";
+  let duplicateItem: any;
+  host.sendHiddenMessage = async (_: unknown, text: string) => {
+    resent = text;
+    duplicateItem = await reopened.upsertItemToolResult({ title: "跟进退款" });
+    if (!reopened.isDuplicateEffect("notify_user", "退款要处理")) notified += 1;
+    reopened.ackBatchToolResult(/#([\w-]+)/.exec(text)![1]!);
+    return "completed";
+  };
+  await reopened.flush();
+  expect(resent).toContain("第 2 次重发");
+  expect(resent).toContain("已发通知：退款要处理");
+  expect(resent).toContain("W-0001");
+  expect(duplicateItem.details).toMatchObject({ duplicate: true });
+  expect(reopened.snapshotState().items).toHaveLength(1);
+  expect(notified).toBe(1);
+  expect(reopened.pending).toEqual([]);
+  expect(reopened.snapshotState().deliveries ?? {}).toEqual({});
+  reopened.stop();
+});
+
+test("new events during a failure backoff do not pull the retry earlier", async () => {
+  const t = await setup();
+  let calls = 0;
+  t.raw.host.sendHiddenMessage = async () => {
+    calls += 1;
+    return "failed";
+  };
+  await t.raw.enqueue({ kind: "notice", text: "a" });
+  await t.raw.flush();
+  expect(calls).toBe(1);
+  await t.raw.enqueue({ kind: "notice", text: "b" });
+  await t.raw.flush(); // 新事件的定时到了，但退避还没到点
+  expect(calls).toBe(1);
   t.owner.stop();
 });

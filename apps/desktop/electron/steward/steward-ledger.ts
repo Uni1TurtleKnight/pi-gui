@@ -79,8 +79,26 @@ export interface StewardState {
   readonly pendingEvents?: readonly StewardPendingEvent[];
   /** 待投事件超上限时累计丢掉的条数，送达时告诉总管后清零。 */
   readonly droppedEventCount?: number;
+  /**
+   * 还没确认处理完的投递（按首条事件 id）：送过几次、处理过程中已经做过哪些有副作用的动作。
+   * 落盘是为了重启或重发时让总管知道“上次已经做了什么”，并在代码层挡掉重复通知和重复建事项。
+   */
+  readonly deliveries?: Readonly<Record<string, StewardDelivery>>;
   /** 总管派出的任务卡住等你（被中断、没给出回复、弹框等你操作），按 `workspaceId:sessionId` 记。 */
   readonly taskWaits?: Readonly<Record<string, StewardTaskWait>>;
+}
+
+export interface StewardDeliveryEffect {
+  readonly tool: string;
+  readonly summary: string;
+  /** 用于代码层去重的键：通知正文、新建事项的标题。 */
+  readonly key?: string;
+  readonly at: string;
+}
+
+export interface StewardDelivery {
+  readonly attempts: number;
+  readonly effects: readonly StewardDeliveryEffect[];
 }
 
 export interface StewardTaskWait {
