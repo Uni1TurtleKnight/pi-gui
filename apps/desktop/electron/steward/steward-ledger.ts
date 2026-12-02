@@ -75,6 +75,16 @@ export interface StewardState {
   /** 每个摘要时段最后一次触发的本地日期，防止同一天重复触发。 */
   readonly digests: Readonly<Record<string, string>>;
   readonly pendingEvents?: readonly StewardPendingEvent[];
+  /** 总管派出的任务卡住等你（被中断、没给出回复、弹框等你操作），按 `workspaceId:sessionId` 记。 */
+  readonly taskWaits?: Readonly<Record<string, StewardTaskWait>>;
+}
+
+export interface StewardTaskWait {
+  readonly workspaceId: string;
+  readonly sessionId: string;
+  readonly reason: "stopped" | "incomplete" | "dialog";
+  readonly waitingSince: string;
+  readonly remindedAt?: string;
 }
 
 export const EMPTY_STEWARD_STATE: StewardState = {

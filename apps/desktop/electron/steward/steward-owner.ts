@@ -58,8 +58,8 @@ const MAX_DELIVERY_RETRIES = 3;
 const RETRY_BASE_MS = 60_000;
 const MAX_SEEN_MESSAGE_IDS = 2000;
 
-/** 送给总管的内部消息：模型能读到，界面不显示。 */
-export type StewardHiddenSender = (text: string) => void;
+/** 送给总管的事件消息类型：display:false，模型能读到，界面不显示。 */
+export const STEWARD_EVENT_MESSAGE_TYPE = "pi-gui.steward-event";
 
 export interface StewardOwnerHost {
   readonly driver: Pick<PiSdkDriver, "createSession">;
@@ -71,17 +71,22 @@ export interface StewardOwnerHost {
   buildCreateSessionOptions(workspaceId: string): Promise<CreateSessionOptions | undefined>;
   seedSession(snapshot: SessionSnapshot): void;
   ensureSessionSubscription(sessionRef: SessionRef): Promise<void>;
-  /** 载入会话（会跑扩展的 session_start，从而登记隐藏消息通道）。 */
-  ensureSessionReady?(sessionRef: SessionRef): Promise<unknown>;
+  /** 你的默认模型。总管常被后台事件唤起，等不到你第一次发消息时才定模型。 */
+  defaultModel?(): { readonly provider: string; readonly modelId: string; readonly thinkingLevel?: string } | undefined;
+  setSessionModel?(sessionRef: SessionRef, provider: string, modelId: string): Promise<unknown>;
+  /** 以 display:false 的自定义消息送给会话：空闲时开一轮，忙时排在本轮之后。 */
+  sendHiddenMessage?(sessionRef: SessionRef, text: string): Promise<void>;
   refreshState(options?: RefreshStateOptions): Promise<DesktopAppState>;
   setSessionPinned(sessionRef: SessionRef, pinned: boolean): Promise<DesktopAppState>;
   selectSession(sessionRef: SessionRef): Promise<DesktopAppState>;
-  /** 隐藏通道不可用时的退路：作为一条普通消息送进去。 */
+  /** 没有隐藏通道时（测试替身）的退路：作为一条普通消息送进去。 */
   deliverBackgroundInstruction(sessionRef: SessionRef, text: string): Promise<string | undefined>;
   cancelCurrentRun(sessionRef: SessionRef): Promise<DesktopAppState>;
   subscribeToSessionEvents(listener: (event: SessionDriverEvent) => void): () => void;
   /** 按 list_threads 给出的 thread id、session id 或子线程 id 找到会话。 */
   resolveThreadRef(threadId: string): SessionRef | undefined;
+  /** 这个会话是不是总管派出的子任务线程。 */
+  isStewardTask?(sessionRef: SessionRef): boolean;
   /** 总管线程变化时通知界面（界面据此只显示总管的汇报）。 */
   onStewardSessionChanged?(): void;
 }
@@ -113,7 +118,6 @@ export class StewardOwner {
   private readonly failedRunIds = new Set<string>();
   private lastFailureAt = 0;
   private saveTail: Promise<void> = Promise.resolve();
-  private readonly hiddenSenders = new Map<string, StewardHiddenSender>();
   private notifier: ((sessionRef: SessionRef, title: string, body: string) => void) | undefined;
   private readonly now: () => Date;
 
@@ -199,7 +203,14 @@ export class StewardOwner {
     if (!workspaceRef) throw new Error(`未知工作区：${workspace.id}`);
 
     const createOptions = (await this.host.buildCreateSessionOptions(workspace.id)) ?? {};
+    const fallback = this.host.defaultModel?.();
     const session = await this.host.driver.createSession(workspaceRef, {
+      ...(fallback
+        ? {
+            initialModel: { provider: fallback.provider, modelId: fallback.modelId },
+            ...(fallback.thinkingLevel ? { initialThinkingLevel: fallback.thinkingLevel } : {}),
+          }
+        : {}),
       ...createOptions,
       title: STEWARD_SESSION_TITLE,
     });
@@ -234,15 +245,6 @@ export class StewardOwner {
 
   /* ── 隐藏消息通道 ─────────────────────────────────────── */
 
-  /** 扩展在每个会话启动时登记；只有总管线程的会被用到。 */
-  registerHiddenSender(sessionId: string, send: StewardHiddenSender): void {
-    this.hiddenSenders.set(sessionId, send);
-  }
-
-  unregisterHiddenSender(sessionId: string, send: StewardHiddenSender): void {
-    if (this.hiddenSenders.get(sessionId) === send) this.hiddenSenders.delete(sessionId);
-  }
-
   /**
    * 别处（例如子线程完成通知）要送给总管的内部消息：进同一个事件队列，
    * 和其他事件合并、落盘，界面上不显示。
@@ -256,16 +258,16 @@ export class StewardOwner {
   }
 
   private async sendToSteward(steward: SessionRef, text: string): Promise<void> {
-    let send = this.hiddenSenders.get(steward.sessionId);
-    if (!send && this.host.ensureSessionReady) {
-      await this.host.ensureSessionReady(steward);
-      send = this.hiddenSenders.get(steward.sessionId);
+    // 老的总管线程可能从没定过模型（创建后还没人发过消息），先补上默认模型再唤起。
+    const config = this.host.sessionFromState(steward)?.config;
+    const fallback = this.host.defaultModel?.();
+    if (!config?.provider && fallback && this.host.setSessionModel) {
+      await this.host.setSessionModel(steward, fallback.provider, fallback.modelId);
     }
-    if (send) {
-      send(text);
+    if (this.host.sendHiddenMessage) {
+      await this.host.sendHiddenMessage(steward, text);
       return;
     }
-    // 拿不到隐藏通道（会话还没载入扩展）时退回普通消息，至少不丢事件。
     await this.host.deliverBackgroundInstruction(steward, text);
   }
 
@@ -379,6 +381,16 @@ export class StewardOwner {
       this.handleStewardRunEnd(event);
       return;
     }
+    // 先按事件类型过滤，高频的流式事件不走后面的查找。
+    if (
+      (event.type === "runCompleted" ||
+        event.type === "runFailed" ||
+        event.type === "hostUiRequest" ||
+        event.type === "sessionUpdated") &&
+      this.isOwnedTask(event.sessionRef)
+    ) {
+      this.trackTaskWait(event);
+    }
     if (event.type !== "runCompleted" && event.type !== "sessionUpdated") return;
     const links = findThreadLinks(this.state, event.sessionRef).filter(
       ({ link }) => link.relation === "watched",
@@ -400,6 +412,58 @@ export class StewardOwner {
           remindedAt: undefined,
         })),
       );
+    }
+  }
+
+  private isOwnedTask(ref: SessionRef): boolean {
+    return (
+      Boolean(this.host.isStewardTask?.(ref)) ||
+      findThreadLinks(this.state, ref).some(({ link }) => link.relation === "owned")
+    );
+  }
+
+  /**
+   * 子任务正常完成或失败时，编排层会通知总管；被中断、没给出回复、或弹框等人操作时不会，
+   * 这里记下来，停够时间后提醒总管转告你。
+   */
+  private trackTaskWait(event: SessionDriverEvent): void {
+    const key = `${event.sessionRef.workspaceId}:${event.sessionRef.sessionId}`;
+    const current = this.state.taskWaits?.[key];
+    const setWait = (reason: "stopped" | "incomplete" | "dialog") =>
+      this.mutateInBackground((state) => ({
+        ...state,
+        taskWaits: {
+          ...state.taskWaits,
+          [key]: { ...event.sessionRef, reason, waitingSince: this.now().toISOString() },
+        },
+      }));
+    const clearWait = () => {
+      if (!current) return;
+      this.mutateInBackground((state) => {
+        const { [key]: _removed, ...rest } = state.taskWaits ?? {};
+        return { ...state, taskWaits: rest };
+      });
+    };
+    if (event.type === "hostUiRequest") {
+      const kind = event.request.kind;
+      if ((kind === "confirm" || kind === "input" || kind === "select") && current?.reason !== "dialog") {
+        setWait("dialog");
+      }
+    } else if (event.type === "runCompleted") {
+      if ((event.snapshot.queuedMessages?.length ?? 0) > 0) return;
+      const outcome = event.snapshot.lastRunOutcome;
+      if (outcome === "stopped" || outcome === "incomplete") setWait(outcome);
+      else clearWait();
+    } else if (event.type === "runFailed") {
+      clearWait();
+    } else if (
+      event.type === "sessionUpdated" &&
+      event.snapshot.status === "running" &&
+      current &&
+      current.reason !== "dialog"
+    ) {
+      // 你或总管让它继续跑了。弹框等待期间会话本来就是 running，不能据此清掉。
+      clearWait();
     }
   }
 
@@ -456,7 +520,12 @@ export class StewardOwner {
       due = wakes.due;
 
       const waiting = this.collectWaitingReminders(now, wakes.state);
-      events.push(...due.map((item): StewardEvent => ({ kind: "wake", item })), ...waiting.events);
+      const taskWaits = this.collectTaskWaits(now);
+      events.push(
+        ...due.map((item): StewardEvent => ({ kind: "wake", item })),
+        ...waiting.events,
+        ...taskWaits.events,
+      );
 
       const digests = dueDigestSlots(this.config, this.state.digests, now);
       const wantsDigest = digests.due.length > 0;
@@ -475,6 +544,13 @@ export class StewardOwner {
           (acc, ref) => updateThreadLinks(acc, ref, (link) => ({ ...link, remindedAt })),
           next,
         );
+        if (taskWaits.reminded.length > 0) {
+          const waits = { ...next.taskWaits };
+          for (const key of taskWaits.reminded) {
+            if (waits[key]) waits[key] = { ...waits[key]!, remindedAt };
+          }
+          next = { ...next, taskWaits: waits };
+        }
         if (wantsDigest || digests.skipped.length > 0) {
           next = {
             ...next,
@@ -518,6 +594,26 @@ export class StewardOwner {
         });
         reminded.push(link);
       }
+    }
+    return { events, reminded };
+  }
+
+  private collectTaskWaits(now: Date): { readonly events: StewardEvent[]; readonly reminded: string[] } {
+    const threshold = this.config!.waitingReminderMinutes * 60_000;
+    const events: StewardEvent[] = [];
+    const reminded: string[] = [];
+    for (const [key, wait] of Object.entries(this.state.taskWaits ?? {})) {
+      if (wait.remindedAt) continue;
+      const waitedMs = now.getTime() - Date.parse(wait.waitingSince);
+      if (waitedMs < threshold) continue;
+      events.push({
+        kind: "task_waiting",
+        threadId: key,
+        threadTitle: this.threadTitle(wait),
+        minutes: Math.round(waitedMs / 60_000),
+        reason: wait.reason,
+      });
+      reminded.push(key);
     }
     return { events, reminded };
   }

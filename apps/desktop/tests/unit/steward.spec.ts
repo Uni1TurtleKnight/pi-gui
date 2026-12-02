@@ -274,7 +274,7 @@ test.describe("steward owner", () => {
   test("events go through the hidden channel when registered; child notices are logged", async () => {
     const { owner, delivered, dataDir } = await setup(() => new Date(2026, 11, 2, 23, 0));
     const hidden: string[] = [];
-    owner.registerHiddenSender(stewardRef.sessionId, (text) => hidden.push(text));
+    (owner as unknown as { host: { sendHiddenMessage: (ref: SessionRef, text: string) => Promise<void> } }).host.sendHiddenMessage = async (_ref, text) => { hidden.push(text); };
     owner.deliverInternalNotice('[Child thread completed] "查对账" (child-1)\nRead its result with read_thread("child-1").');
     await expect.poll(() => hidden.length).toBe(1);
     expect(delivered).toEqual([]);
@@ -282,6 +282,33 @@ test.describe("steward owner", () => {
     expect(owner.snapshotState().pendingEvents ?? []).toEqual([]);
     const log = await readFile(path.join(dataDir, "events.jsonl"), "utf8");
     expect(log).toContain('"kind":"child_finished"');
+  });
+
+  test("an owned task that was stopped or is stuck on a dialog is reminded once; a finished one is not", async () => {
+    let clock = new Date(2026, 11, 2, 23, 0);
+    const { owner, delivered, emit } = await setup(() => clock);
+    await owner.upsertItemToolResult({ title: "对账任务", ownThreadIds: ["manual"] });
+
+    emit({ type: "runCompleted", sessionRef: manualRef, snapshot: { queuedMessages: [], lastRunOutcome: "completed" } } as never);
+    clock = new Date(2026, 11, 2, 23, 40);
+    await owner.tick();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(delivered).toEqual([]);
+
+    emit({ type: "runCompleted", sessionRef: manualRef, snapshot: { queuedMessages: [], lastRunOutcome: "stopped" } } as never);
+    clock = new Date(2026, 11, 3, 0, 15);
+    await owner.tick();
+    await expect.poll(() => delivered.length).toBe(1);
+    expect(delivered[0]).toContain("任务「PIX-4600 排查」(threadId=ws-work:manual) 被中断，已 35 分钟");
+
+    // 继续跑会清掉；弹框等待在 running 期间不被清掉。
+    emit({ type: "sessionUpdated", sessionRef: manualRef, snapshot: { status: "running" } } as never);
+    emit({ type: "hostUiRequest", sessionRef: manualRef, request: { kind: "confirm" } } as never);
+    emit({ type: "sessionUpdated", sessionRef: manualRef, snapshot: { status: "running" } } as never);
+    clock = new Date(2026, 11, 3, 0, 50);
+    await owner.tick();
+    await expect.poll(() => delivered.length).toBe(2);
+    expect(delivered[1]).toContain("弹出了确认框或输入框");
   });
 
   test("rejects linking unknown threads", async () => {

@@ -1081,6 +1081,35 @@ export class SessionSupervisor {
     return sending;
   }
 
+  /**
+   * Sends model-only context (`display: false`) that starts a turn when idle and queues as a
+   * follow-up while busy. Waits for pending reloads first, like a user send: a new session
+   * resolves its model only after extensions register their providers, and a turn started
+   * before that runs with no model. Resolves once pi has the message, not when the turn ends;
+   * a turn that fails reports through the usual runFailed event.
+   */
+  async sendHiddenMessage(
+    sessionRef: SessionRef,
+    message: { readonly customType: string; readonly text: string },
+  ): Promise<void> {
+    const record = await this.ensureRecord(sessionRef);
+    record.sendsSettling += 1;
+    try {
+      await this.settleReloadsBeforeSend(record);
+    } finally {
+      record.sendsSettling -= 1;
+    }
+    const session = this.requireSession(record);
+    void session
+      .sendCustomMessage(
+        { customType: message.customType, content: message.text, display: false },
+        { triggerTurn: true, deliverAs: "followUp" },
+      )
+      .catch((error: unknown) => {
+        console.warn(`[pi-sdk-driver] hidden message failed for ${sessionKey(record.ref)}:`, error);
+      });
+  }
+
   /** Synchronous until the session counts as busy (promptStarting, or a command running). */
   private async sendReadyMessage(record: ManagedSessionRecord, input: SendInput): Promise<void> {
     const session = this.requireSession(record);

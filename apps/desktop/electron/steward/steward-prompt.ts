@@ -54,6 +54,13 @@ export type StewardEvent =
       readonly threadTitle: string;
       readonly minutes: number;
     }
+  | {
+      readonly kind: "task_waiting";
+      readonly threadId: string;
+      readonly threadTitle: string;
+      readonly minutes: number;
+      readonly reason: "stopped" | "incomplete" | "dialog";
+    }
   | { readonly kind: "digest"; readonly slot: string; readonly skipped: readonly string[] }
   | { readonly kind: "notice"; readonly text: string };
 
@@ -101,6 +108,15 @@ export function formatStewardEvents(events: readonly StewardEvent[], now: Date):
     lines.push("", "## 会话在等他回复");
     for (const entry of waiting) {
       lines.push(`- 会话「${entry.threadTitle}」(threadId=${entry.threadId}) 已等 ${entry.minutes} 分钟 → ${entry.item.id}「${entry.item.title}」`);
+    }
+  }
+
+  const tasks = events.filter((entry) => entry.kind === "task_waiting");
+  if (tasks.length > 0) {
+    lines.push("", "## 你派出的任务卡住了");
+    const why = { stopped: "被中断", incomplete: "最后没给出回复", dialog: "弹出了确认框或输入框在等他操作" };
+    for (const entry of tasks) {
+      lines.push(`- 任务「${entry.threadTitle}」(threadId=${entry.threadId}) ${why[entry.reason]}，已 ${entry.minutes} 分钟`);
     }
   }
 

@@ -101,6 +101,14 @@ export class PiSdkDriver implements SessionDriver {
     return this.supervisor.cancelCurrentRun(sessionRef);
   }
 
+  /** Model-only context that starts a turn when idle; see SessionSupervisor.sendHiddenMessage. */
+  sendHiddenMessage(
+    sessionRef: SessionRef,
+    message: { readonly customType: string; readonly text: string },
+  ): Promise<void> {
+    return this.supervisor.sendHiddenMessage(sessionRef, message);
+  }
+
   setSessionModel(sessionRef: SessionRef, selection: SessionModelSelection): Promise<void> {
     return this.supervisor.setSessionModel(sessionRef, selection);
   }

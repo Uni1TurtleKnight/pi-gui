@@ -50,12 +50,7 @@ export interface StewardRuntimeBridge {
   upsertItem(input: StewardItemToolInput): Promise<AgentToolResult<unknown>>;
   stopThread(ctx: ExtensionContext, threadId: string): Promise<AgentToolResult<unknown>>;
   notifyUser(ctx: ExtensionContext, message: string): Promise<void>;
-  /** 登记本会话的隐藏消息通道：主进程用它把事件送给总管，界面不显示。 */
-  registerHiddenSender(ctx: ExtensionContext, send: (text: string) => void): void;
-  unregisterHiddenSender(ctx: ExtensionContext, send: (text: string) => void): void;
 }
-
-export const STEWARD_EVENT_MESSAGE_TYPE = "pi-gui.steward-event";
 
 function textResult(text: string, details: unknown = {}): AgentToolResult<unknown> {
   return { content: [{ type: "text", text }], details };
@@ -204,21 +199,6 @@ export function createStewardRuntimeTools(
 export function createStewardRuntimeExtension(bridge: StewardRuntimeBridge): ExtensionFactory {
   return (pi: ExtensionAPI) => {
     for (const tool of createStewardRuntimeTools(bridge)) pi.registerTool(tool);
-
-    // display:false 的自定义消息只进模型上下文，TurtlePi 界面不画；空闲时触发一轮，忙时排在本轮之后。
-    const send = (text: string) =>
-      pi.sendMessage(
-        { customType: STEWARD_EVENT_MESSAGE_TYPE, content: text, display: false },
-        { triggerTurn: true, deliverAs: "followUp" },
-      );
-    pi.on("session_start", (_event, ctx) => {
-      bridge.registerHiddenSender(ctx, send);
-      return undefined;
-    });
-    pi.on("session_shutdown", (_event, ctx) => {
-      bridge.unregisterHiddenSender(ctx, send);
-      return undefined;
-    });
 
     // 总管线程由主进程在创建后才登记，session_start 时可能还认不出来，所以每轮开始前再对一次。
     pi.on("before_agent_start", (event, ctx) => {

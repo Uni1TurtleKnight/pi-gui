@@ -230,10 +230,6 @@ function createStoreBackedStewardRuntimeBridge(): StewardRuntimeBridge {
     listItems: (input) => store.steward.listItemsToolResult(input),
     upsertItem: (input) => store.steward.upsertItemToolResult(input),
     stopThread: (_ctx, threadId) => store.steward.stopThreadToolResult(threadId),
-    registerHiddenSender: (ctx, send) =>
-      store.steward.registerHiddenSender(ctx.sessionManager.getSessionId(), send),
-    unregisterHiddenSender: (ctx, send) =>
-      store.steward.unregisterHiddenSender(ctx.sessionManager.getSessionId(), send),
     notifyUser: async (ctx, message) => {
       const sessionRef = sessionRefFromExtensionContext(ctx);
       store.steward.recordNotify(message);

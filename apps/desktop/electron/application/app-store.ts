@@ -158,7 +158,7 @@ import {
   type ScheduledTaskOwner,
 } from "../scheduled-tasks/app-store-scheduled-tasks";
 import { earliestScheduledWakeAt } from "../scheduled-tasks/scheduled-task-schedule";
-import { StewardOwner } from "../steward/steward-owner";
+import { STEWARD_EVENT_MESSAGE_TYPE, StewardOwner } from "../steward/steward-owner";
 import {
   readScheduledTasksFile,
   writeScheduledTasksFile,
@@ -611,7 +611,35 @@ export class DesktopAppStore {
           this.updateSessionConfig(snapshot.ref, snapshot.config);
         },
         ensureSessionSubscription: (sessionRef) => this.ensureSessionSubscription(sessionRef),
-        ensureSessionReady: (sessionRef) => this.ensureSessionReady(sessionRef),
+        defaultModel: () => {
+          const settings = this.state.globalModelSettings;
+          return settings.defaultProvider && settings.defaultModelId
+            ? {
+                provider: settings.defaultProvider,
+                modelId: settings.defaultModelId,
+                ...(settings.defaultThinkingLevel
+                  ? { thinkingLevel: settings.defaultThinkingLevel }
+                  : {}),
+              }
+            : undefined;
+        },
+        setSessionModel: (sessionRef, provider, modelId) =>
+          this.driver.setSessionModel(sessionRef, { provider, modelId }),
+        sendHiddenMessage: (sessionRef, text) =>
+          this.driver.sendHiddenMessage(sessionRef, {
+            customType: STEWARD_EVENT_MESSAGE_TYPE,
+            text,
+          }),
+        isStewardTask: (sessionRef) =>
+          this.state.orchestrationChildren.some(
+            (child) =>
+              child.childWorkspaceId === sessionRef.workspaceId &&
+              child.childSessionId === sessionRef.sessionId &&
+              this.steward.isStewardSession({
+                workspaceId: child.parentWorkspaceId,
+                sessionId: child.parentSessionId,
+              }),
+          ),
         onStewardSessionChanged: () => {
           this.emit();
         },
