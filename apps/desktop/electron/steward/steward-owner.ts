@@ -135,6 +135,12 @@ export class StewardOwner {
   private notifier: ((sessionRef: SessionRef, title: string, body: string) => void) | undefined;
   /** 你停掉送事件的那一轮后，只排了 30 分钟兜底；你一和总管说话就提前送。 */
   private waitingAfterStop = false;
+  private flushDueAt = 0;
+  /** 正在投递的批次编号和总管是否已对它调用 steward_ack。 */
+  private currentBatchId: string | undefined;
+  private batchAcked = false;
+  /** 每批（按首条事件 id）送过几次，重发时让总管先核对，避免重复处理。 */
+  private readonly attempts = new Map<string, number>();
   /** flush 进行中又有人要求投递：结束后补一次，不让新事件的调度被吞掉。 */
   private flushRequested = false;
   /** 正在投递的事件 id；队列溢出时不丢它们，也不算进丢弃数。 */
@@ -210,7 +216,10 @@ export class StewardOwner {
     if (this.disabledReason) throw new Error(`总管已停用：${this.disabledReason}`);
     const config = this.config!;
     const existing = this.liveStewardSession();
-    if (existing) return this.host.selectSession(existing);
+    if (existing) {
+      this.resumePending();
+      return this.host.selectSession(existing);
+    }
 
     await mkdir(config.workspacePath, { recursive: true });
     let workspace = this.findWorkspace(config.workspacePath);
@@ -241,7 +250,13 @@ export class StewardOwner {
     this.host.onStewardSessionChanged?.();
     await this.host.refreshState({ clearLastError: true, persistState: false, emitState: false });
     await this.host.setSessionPinned(session.ref, true);
+    // 之前的总管被归档时留下的事件，交给新的总管。
+    this.resumePending();
     return this.host.selectSession(session.ref);
+  }
+
+  private resumePending(): void {
+    if (this.pending.length > 0) this.scheduleFlush(5_000);
   }
 
   private liveStewardSession(): SessionRef | undefined {
@@ -368,6 +383,17 @@ export class StewardOwner {
     await this.host.cancelCurrentRun(ref);
     await this.ledger.appendEvent("thread_stopped", { sessionRef: ref });
     return { content: [{ type: "text", text: `已停止「${session.title}」。` }], details: { sessionRef: ref } };
+  }
+
+  ackBatchToolResult(batchId: string): AgentToolResult<unknown> {
+    if (batchId === this.currentBatchId) {
+      this.batchAcked = true;
+      return { content: [{ type: "text", text: "已确认，这批事件不会再重发。" }], details: { batchId } };
+    }
+    return {
+      content: [{ type: "text", text: "这个编号不是当前正在处理的那批（可能已经确认过），不需要再确认。" }],
+      details: { batchId, current: false },
+    };
   }
 
   recordNotify(message: string): void {
@@ -610,7 +636,8 @@ export class StewardOwner {
       return {
         dingtalk: (current) => ({
           // 读不完整时游标原地不动，记住已读完的会话，下一轮接着读剩下的；已交出的消息靠 id 去重。
-          ...(result.complete ? { cursor: result.end } : current.cursor ? { cursor: current.cursor } : {}),
+          // 第一轮就没读完时，把起点固定在这一轮的起点，不随时间往后滚。
+          cursor: result.complete ? result.end : (current.cursor ?? result.start),
           ...(result.complete
             ? {}
             : { partialReadThrough: { ...current.partialReadThrough, ...result.readThrough } }),
@@ -675,9 +702,13 @@ export class StewardOwner {
     this.scheduleFlush(Math.max(0, Math.min(delayMs, untilDeadline)));
   }
 
+  /** 只会把下一次投递提前，不会推后：新事件的定时不会被 30 分钟兜底或失败退避盖掉。 */
   private scheduleFlush(delayMs: number): void {
     if (this.stopped) return;
+    const dueAt = Date.now() + delayMs;
+    if (this.flushTimer && this.flushDueAt <= dueAt) return;
     if (this.flushTimer) clearTimeout(this.flushTimer);
+    this.flushDueAt = dueAt;
     this.flushTimer = setTimeout(() => {
       this.flushTimer = undefined;
       void this.flush();
@@ -720,8 +751,14 @@ export class StewardOwner {
         });
       }
       const ids = new Set(batch.map((entry) => entry.id));
-      const text = formatStewardEvents(events, this.now(), batch[0]!.id.slice(0, 8));
+      const firstId = batch[0]!.id;
+      const attempt = (this.attempts.get(firstId) ?? 0) + 1;
+      this.attempts.set(firstId, attempt);
+      const batchId = `${firstId.slice(0, 8)}-${attempt}`;
+      const text = formatStewardEvents(events, this.now(), batchId, attempt);
       this.inFlightIds = ids;
+      this.currentBatchId = batchId;
+      this.batchAcked = false;
       const kinds = events.map((event) => event.kind);
 
       let outcome: SessionRunOutcome | "busy" | "archived";
@@ -733,22 +770,33 @@ export class StewardOwner {
         outcome = code === "SESSION_BUSY" ? "busy" : code === "SESSION_ARCHIVED" ? "archived" : "failed";
         failure = error instanceof Error ? error.message : String(error);
       } finally {
-        this.inFlightIds = new Set();
+        this.currentBatchId = undefined;
       }
 
-      if (outcome === "completed") {
+      // 总管调用了 steward_ack 就算处理完，和这一轮怎么结束无关（截断后恢复、扩展让它继续跑都不影响）；
+      // 它忘了确认但这一轮正常结束，也算送达。
+      if (this.batchAcked || outcome === "completed") {
         this.deliveryFailures = 0;
         this.notifiedGiveUp = false;
-        await this.mutate((state) => ({
-          ...state,
-          pendingEvents: (state.pendingEvents ?? []).filter((entry) => !ids.has(entry.id)),
-          droppedEventCount: Math.max(0, (state.droppedEventCount ?? 0) - dropped),
-        })).catch((error: unknown) => console.error("[steward] 出队落盘失败", error));
-        void this.ledger.appendEvent("events_delivered", { kinds }).catch(() => undefined);
+        this.attempts.delete(firstId);
+        try {
+          await this.mutate((state) => ({
+            ...state,
+            pendingEvents: (state.pendingEvents ?? []).filter((entry) => !ids.has(entry.id)),
+            droppedEventCount: Math.max(0, (state.droppedEventCount ?? 0) - dropped),
+          }));
+          void this.ledger.appendEvent("events_delivered", { kinds, acked: this.batchAcked }).catch(() => undefined);
+        } catch (error) {
+          console.error("[steward] 出队落盘失败", error);
+        } finally {
+          // 出队写盘之后才放开：这之前队列溢出也不会把它们当成丢弃。
+          this.inFlightIds = new Set();
+        }
         // 这一批之外还有（分批剩下的，或送的过程中新来的），紧接着送。
         if (this.pending.length > 0) next = { delayMs: 1_000 };
         return;
       }
+      this.inFlightIds = new Set();
       void this.ledger
         .appendEvent("events_not_delivered", { kinds, outcome, error: failure })
         .catch(() => undefined);
@@ -774,13 +822,14 @@ export class StewardOwner {
       };
     } finally {
       this.flushing = false;
-      // 进行中被要求过投递（例如你停掉时正好来了新事件），优先马上补送。
-      if (this.flushRequested && this.pending.length > 0) {
-        this.flushRequested = false;
+      this.inFlightIds = new Set();
+      // 进行中被要求过投递（例如你停掉时正好来了新事件），马上补送；失败退避中则不提前，避免频繁重试。
+      const failing = this.deliveryFailures > 0;
+      if (this.flushRequested && this.pending.length > 0 && !failing) {
         this.scheduleFlush(1_000);
-      } else if (next) {
-        this.scheduleFlush(next.delayMs);
       }
+      this.flushRequested = false;
+      if (next) this.scheduleFlush(next.delayMs);
     }
   }
 

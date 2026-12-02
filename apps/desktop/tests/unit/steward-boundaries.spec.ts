@@ -333,7 +333,7 @@ test("watched: queued completion ignored, reminds only once until next running e
   await t.owner.whenSettled();
   expect([link().waitingSince, link().remindedAt]).toEqual([undefined, undefined]);
 });
-test("direct non-steward invocation denied for all four tools; stop self denied", async () => {
+test("direct non-steward invocation denied for every steward tool; stop self denied", async () => {
   let invoked = 0;
   const bridge: any = new Proxy(
     { isStewardSession: () => false },
@@ -346,7 +346,7 @@ test("direct non-steward invocation denied for all four tools; stop self denied"
     },
   );
   const tools = createStewardRuntimeTools(bridge);
-  expect(tools).toHaveLength(4);
+  expect(tools).toHaveLength(5);
   for (const tool of tools) {
     const r = await tool.execute("call", {}, undefined, undefined, {} as never);
     expect(r.content[0]).toMatchObject({ text: "这个工具只在总管线程里可用。" });

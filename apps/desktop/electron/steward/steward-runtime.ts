@@ -17,12 +17,14 @@ export const stewardItemsToolName = "steward_items";
 export const stewardItemToolName = "steward_item";
 export const stopThreadToolName = "stop_thread";
 export const notifyUserToolName = "notify_user";
+export const stewardAckToolName = "steward_ack";
 
 export const stewardToolNames: readonly string[] = [
   stewardItemsToolName,
   stewardItemToolName,
   stopThreadToolName,
   notifyUserToolName,
+  stewardAckToolName,
 ];
 
 export interface StewardItemToolInput {
@@ -50,6 +52,8 @@ export interface StewardRuntimeBridge {
   upsertItem(input: StewardItemToolInput): Promise<AgentToolResult<unknown>>;
   stopThread(ctx: ExtensionContext, threadId: string): Promise<AgentToolResult<unknown>>;
   notifyUser(ctx: ExtensionContext, message: string): Promise<void>;
+  /** 总管声明一批 [总管事件] 已处理完；主进程据此出队，不再靠回复的结束方式推断。 */
+  ackBatch(batchId: string): AgentToolResult<unknown>;
 }
 
 function textResult(text: string, details: unknown = {}): AgentToolResult<unknown> {
@@ -191,6 +195,25 @@ export function createStewardRuntimeTools(
         if (!message) return textResult("notify_user 需要 message。");
         await bridge.notifyUser(ctx, message.slice(0, 200));
         return textResult("已通知。");
+      },
+    },
+    {
+      name: stewardAckToolName,
+      label: "Acknowledge steward events",
+      description:
+        "处理完一条 [总管事件]（账本已更新、需要汇报的已写好）后调用，batch_id 是事件头里 # 后面的编号。没调用的事件会被重发。",
+      promptSnippet: "steward_ack: 处理完一批 [总管事件] 后确认",
+      parameters: {
+        type: "object",
+        properties: { batch_id: { type: "string" } },
+        required: ["batch_id"],
+      },
+      async execute(_id, params, _signal, _update, ctx) {
+        const denied = guard(ctx);
+        if (denied) return denied;
+        const batchId = isRecord(params) ? str(params.batch_id) : undefined;
+        if (!batchId) return textResult("steward_ack 需要 batch_id。");
+        return bridge.ackBatch(batchId.replace(/^#/, ""));
       },
     },
   ];

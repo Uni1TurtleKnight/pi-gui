@@ -110,7 +110,14 @@ export async function sweepDingTalk(input: {
   );
   const conversations = asArray(asRecord(recent.data).conversations).map(asRecord);
 
-  const targets: { id: string; name: string; type: "direct" | "group"; reason: "direct" | "linked" }[] = [];
+  const targets: {
+    id: string;
+    name: string;
+    type: "direct" | "group";
+    reason: "direct" | "linked";
+    /** 这个窗口里已经读到的位置；有就从这里接着读，不重读。 */
+    readFrom?: string;
+  }[] = [];
   const otherGroups: DingTalkConversationSummary[] = [];
   for (const conversation of conversations) {
     const id = asString(conversation.conversationId);
@@ -121,8 +128,11 @@ export async function sweepDingTalk(input: {
     const readUntil = input.alreadyRead?.[id];
     const latest = Date.parse(asString(conversation.latestMessageTime));
     if (readUntil && Number.isFinite(latest) && latest < Date.parse(readUntil)) continue;
-    if (type === "direct") targets.push({ id, name, type, reason: "direct" });
-    else if (input.linkedConversations.has(id)) targets.push({ id, name, type, reason: "linked" });
+    const readFrom = readUntil ? { readFrom: readUntil } : {};
+    if (type === "direct") targets.push({ id, name, type, reason: "direct", ...readFrom });
+    else if (input.linkedConversations.has(id)) {
+      targets.push({ id, name, type, reason: "linked", ...readFrom });
+    }
     else {
       otherGroups.push({
         conversationId: id,
@@ -133,11 +143,17 @@ export async function sweepDingTalk(input: {
       });
     }
   }
-  // 同一窗口里还没读过的会话排在前面，保证即使前面的会话一直有新消息，后面的也能轮到。
-  if (input.alreadyRead) {
-    const read = input.alreadyRead;
-    targets.sort((a, b) => Number(a.id in read) - Number(b.id in read));
-  }
+  // 公平轮转：这个窗口里没读过的排最前，读过的按上次读到的时间从早到晚，
+  // 即使前面的会话一直有新消息，每个会话也会在几轮内轮到。
+  targets.sort((a, b) =>
+    a.readFrom === b.readFrom
+      ? 0
+      : a.readFrom === undefined
+        ? -1
+        : b.readFrom === undefined
+          ? 1
+          : Date.parse(a.readFrom) - Date.parse(b.readFrom),
+  );
   if (targets.length > MAX_TARGET_CONVERSATIONS) {
     // 没读到的会话不能当作读完，游标留在原处，下一轮（已读的按 id 去重）再读。
     complete = false;
@@ -154,7 +170,7 @@ export async function sweepDingTalk(input: {
           "chat",
           "+chat-messages",
           `--open-conversation-id=${target.id}`,
-          `--start=${start}`,
+          `--start=${target.readFrom ?? start}`,
           `--end=${end}`,
           "--page-all",
           `--max-items=${MAX_MESSAGES_PER_CONVERSATION}`,

@@ -422,7 +422,8 @@ test("a delivery requested while one is in flight is not swallowed", async () =>
   await t.raw.flush(); // 计时器在投递进行中触发
   release("stopped");
   await first;
-  expect(scheduled.at(-1)).toBe(1000);
+  // 补送的 1 秒和 30 分钟兜底都会申请，真实调度只取更早的那个。
+  expect(scheduled).toContain(1000);
   expect(t.owner.pending).toHaveLength(2);
   t.owner.stop();
 });
@@ -444,5 +445,122 @@ test("events being delivered are never counted as dropped when the queue overflo
   ]);
   release("completed");
   await flushing;
+  t.owner.stop();
+});
+
+/* ── 终审问题 ─────────────────────────────────────────── */
+
+test("a batch the steward acknowledged is dequeued even when its turn did not end cleanly", async () => {
+  const t = await setup();
+  t.raw.host.sendHiddenMessage = async (_: unknown, text: string) => {
+    const batchId = /#([\w-]+)/.exec(text)![1]!;
+    t.owner.ackBatchToolResult(batchId);
+    return "incomplete"; // 例如输出被截断后又恢复
+  };
+  await t.raw.enqueue({ kind: "notice", text: "x" });
+  await t.raw.flush();
+  expect(t.owner.pending).toEqual([]);
+  t.owner.stop();
+});
+
+test("a resent batch says so and carries a fresh id, so the steward can check before acting", async () => {
+  const t = await setup();
+  const texts: string[] = [];
+  t.raw.host.sendHiddenMessage = async (_: unknown, text: string) => {
+    texts.push(text);
+    return texts.length === 1 ? "failed" : "completed";
+  };
+  await t.raw.enqueue({ kind: "notice", text: "x" });
+  await t.raw.flush();
+  await t.raw.flush();
+  expect(texts[0]).not.toContain("重发");
+  expect(texts[1]).toContain("第 2 次重发");
+  expect(/#([\w-]+)/.exec(texts[0]!)![1]).not.toBe(/#([\w-]+)/.exec(texts[1]!)![1]);
+  expect(t.owner.ackBatchToolResult("stale-1").details).toMatchObject({ current: false });
+  t.owner.stop();
+});
+
+test("every conversation gets read within a few sweeps even when all stay active", async () => {
+  const counts = new Map<string, number>();
+  let alreadyRead: Record<string, string> = {};
+  for (let round = 0; round < 6; round++) {
+    const end = new Date(Date.parse("2026-12-02T12:00:00Z") + round * 60_000);
+    const result = await sweepDingTalk({
+      start: new Date("2026-12-02T10:00:00Z"),
+      end,
+      selfUserId: "self",
+      linkedConversations: new Map(),
+      alreadyRead,
+      run: async (argv) => {
+        if (argv[1] === "+recent-conversations") {
+          return {
+            data: {
+              conversations: Array.from({ length: 51 }, (_, i) => ({
+                conversationId: `c${i}`,
+                type: "direct",
+                latestMessageTime: new Date(+end - 1000).toISOString(),
+              })),
+            },
+          };
+        }
+        if (argv[1] === "+chat-messages") {
+          const id = argv.find((arg) => arg.startsWith("--open-conversation-id="))!.split("=")[1]!;
+          counts.set(id, (counts.get(id) ?? 0) + 1);
+          return { messages: [], complete: true };
+        }
+        return { items: [] };
+      },
+    });
+    alreadyRead = { ...alreadyRead, ...result.readThrough };
+  }
+  // 每轮被挤掉的会话下一轮一定最先读，所以任何会话至多隔一轮就会读到。
+  expect(counts.size).toBe(51);
+  expect(Math.min(...counts.values())).toBeGreaterThanOrEqual(3);
+});
+
+test("an already-read conversation is read only from where it stopped", async () => {
+  const starts: string[] = [];
+  await sweepDingTalk({
+    start: new Date("2026-12-02T10:00:00Z"),
+    end: new Date("2026-12-02T12:00:00Z"),
+    selfUserId: "self",
+    linkedConversations: new Map(),
+    alreadyRead: { c0: "2026-12-02T11:30:00Z" },
+    run: async (argv) => {
+      if (argv[1] === "+recent-conversations") {
+        return { data: { conversations: [{ conversationId: "c0", type: "direct", latestMessageTime: "2026-12-02T11:59:00Z" }] } };
+      }
+      if (argv[1] === "+chat-messages") {
+        starts.push(argv.find((arg) => arg.startsWith("--start="))!);
+        return { messages: [], complete: true };
+      }
+      return { items: [] };
+    },
+  });
+  expect(starts).toEqual(["--start=2026-12-02T11:30:00Z"]);
+});
+
+test("reopening the steward after an archive picks up events left behind", async () => {
+  const t = await setup();
+  const scheduled: number[] = [];
+  t.raw.scheduleFlush = (ms: number) => scheduled.push(ms);
+  await t.raw.mutate((state: any) => ({
+    ...state,
+    pendingEvents: [{ id: "left", at: Date.now(), event: { kind: "notice", text: "left behind" } }],
+  }));
+  await t.owner.openSteward();
+  expect(scheduled).toContain(5000);
+  t.owner.stop();
+});
+
+test("a later fallback never pushes back an earlier scheduled delivery", async () => {
+  const t = await setup();
+  t.raw.scheduleFlush = (StewardOwner.prototype as any).scheduleFlush.bind(t.raw);
+  t.raw.scheduleFlush(30_000);
+  const due = t.raw.flushDueAt;
+  t.raw.scheduleFlush(1_800_000);
+  expect(t.raw.flushDueAt).toBe(due);
+  t.raw.scheduleFlush(1_000);
+  expect(t.raw.flushDueAt).toBeLessThan(due);
   t.owner.stop();
 });

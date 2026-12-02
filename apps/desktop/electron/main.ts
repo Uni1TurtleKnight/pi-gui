@@ -230,6 +230,7 @@ function createStoreBackedStewardRuntimeBridge(): StewardRuntimeBridge {
     listItems: (input) => store.steward.listItemsToolResult(input),
     upsertItem: (input) => store.steward.upsertItemToolResult(input),
     stopThread: (_ctx, threadId) => store.steward.stopThreadToolResult(threadId),
+    ackBatch: (batchId) => store.steward.ackBatchToolResult(batchId),
     notifyUser: async (ctx, message) => {
       const sessionRef = sessionRefFromExtensionContext(ctx);
       store.steward.recordNotify(message);
