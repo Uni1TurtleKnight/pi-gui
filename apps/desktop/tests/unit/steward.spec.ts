@@ -224,7 +224,7 @@ test.describe("steward owner", () => {
       resolveThreadRef: (threadId) => (threadId === "manual" ? manualRef : undefined),
     };
     const { run } = fakeDws();
-    const owner = new StewardOwner(host, { dataDir, dwsRunner: run, now });
+    const owner = new StewardOwner(host, { dataDir, dwsRunner: run, now, runEndGraceMs: 10 });
     await owner.start();
     // 只保留事件订阅，定时器由测试手动 tick。
     const raw = owner as unknown as { firstTickTimer?: NodeJS.Timeout; tickTimer?: NodeJS.Timeout };
@@ -290,12 +290,14 @@ test.describe("steward owner", () => {
     await owner.upsertItemToolResult({ title: "对账任务", ownThreadIds: ["manual"] });
 
     emit({ type: "runCompleted", sessionRef: manualRef, snapshot: { queuedMessages: [], lastRunOutcome: "completed" } } as never);
+    await owner.whenSettled();
     clock = new Date(2026, 11, 2, 23, 40);
     await owner.tick();
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(delivered).toEqual([]);
 
-    emit({ type: "runCompleted", sessionRef: manualRef, snapshot: { queuedMessages: [], lastRunOutcome: "stopped" } } as never);
+    emit({ type: "sessionUpdated", sessionRef: manualRef, snapshot: { status: "idle", lastRunOutcome: "stopped" } } as never);
+    await owner.whenSettled();
     clock = new Date(2026, 11, 3, 0, 15);
     await owner.tick();
     await expect.poll(() => delivered.length).toBe(1);
@@ -303,8 +305,11 @@ test.describe("steward owner", () => {
 
     // 继续跑会清掉；弹框等待在 running 期间不被清掉。
     emit({ type: "sessionUpdated", sessionRef: manualRef, snapshot: { status: "running" } } as never);
+    await owner.whenSettled();
     emit({ type: "hostUiRequest", sessionRef: manualRef, request: { kind: "confirm" } } as never);
+    await owner.whenSettled();
     emit({ type: "sessionUpdated", sessionRef: manualRef, snapshot: { status: "running" } } as never);
+    await owner.whenSettled();
     clock = new Date(2026, 11, 3, 0, 50);
     await owner.tick();
     await expect.poll(() => delivered.length).toBe(2);
@@ -342,9 +347,11 @@ test.describe("steward timeline", () => {
       message("assistant", "[静默]"),
       message("assistant", "[静", "streaming"),
     ];
+    // 事件本身走隐藏消息不会出现在这里；用户自己发的同样开头的话照常显示。
     expect(stewardVisibleTimeline(items).map((item) => (item as { text: string }).text)).toEqual([
       "今天还有什么没收尾？",
       "还有 2 项没收尾",
+      "[总管事件 · 1 条 · 12-2 10:00]\n...",
     ]);
   });
 });

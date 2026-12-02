@@ -550,9 +550,10 @@ export class DesktopAppStore {
           submitOptions,
         ),
       deliverBackgroundInstruction: async (sessionRef, text, options) => {
-        // 发给总管的子线程通知走总管的隐藏事件通道：模型照常收到，界面只留总管的汇报。
-        if (this.steward.isStewardSession(sessionRef)) {
-          this.steward.deliverInternalNotice(text);
+        // 只有发给总管的子线程完成通知改走隐藏事件通道（模型照常收到，界面只留总管的汇报）；
+        // 其他线程发给总管的消息保持原来的投递方式和返回语义。
+        if (this.steward.isStewardSession(sessionRef) && text.startsWith("[Child thread ")) {
+          await this.steward.deliverInternalNotice(text);
           return undefined;
         }
         return this.conversationOwner.deliverBackgroundInstruction(sessionRef, text, options);
@@ -630,6 +631,10 @@ export class DesktopAppStore {
             customType: STEWARD_EVENT_MESSAGE_TYPE,
             text,
           }),
+        hasPendingDialog: (sessionRef) => {
+          const ui = this.state.sessionExtensionUiBySession[sessionKey(sessionRef)];
+          return ui ? ui.pendingDialogs.length > 0 : undefined;
+        },
         isStewardTask: (sessionRef) =>
           this.state.orchestrationChildren.some(
             (child) =>

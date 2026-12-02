@@ -1,0 +1,140 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
+import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
+import type { AgentSessionRuntime } from "@earendil-works/pi-coding-agent";
+import type { SessionDriverEvent } from "@pi-gui/session-driver";
+import { PiSdkDriver } from "../dist/pi-sdk-driver.js";
+import { createAgentSessionRuntimeWithNpmFallback } from "../dist/npm-package-fallback.js";
+
+type StreamFunction = AgentSessionRuntime["session"]["agent"]["streamFunction"];
+
+function reply(model: Parameters<StreamFunction>[0], text: string, gate?: Promise<void>) {
+  const stream = createAssistantMessageEventStream();
+  const message: AssistantMessage = {
+    role: "assistant",
+    content: [{ type: "text", text }],
+    api: model.api,
+    provider: model.provider,
+    model: model.id,
+    usage: {
+      input: 1,
+      output: 1,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 2,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason: "stop",
+    timestamp: Date.now(),
+  };
+  void (gate ?? Promise.resolve()).then(() => {
+    stream.push({ type: "start", partial: { ...message, content: [] } });
+    stream.push({ type: "done", reason: "stop", message });
+  });
+  return stream;
+}
+
+/** Real installed Pi; only the provider is scripted and no network is reachable. */
+async function fixture(t: TestContext, streamFunction: StreamFunction) {
+  const root = await mkdtemp(join(tmpdir(), "pi-gui-hidden-message-"));
+  const agentDir = join(root, "agent");
+  const cwd = join(root, "workspace");
+  await mkdir(agentDir);
+  await mkdir(cwd);
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  t.after(() => {
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+  });
+  await writeFile(join(agentDir, "auth.json"), "{}");
+  await writeFile(
+    join(agentDir, "settings.json"),
+    JSON.stringify({ packages: [], compaction: { enabled: false }, cacheWarming: "off" }),
+  );
+  await writeFile(
+    join(agentDir, "models.json"),
+    JSON.stringify({
+      providers: {
+        "hidden-message-test": {
+          baseUrl: "http://127.0.0.1:9/never-contact",
+          apiKey: "LOCAL_TEST_CANARY",
+          api: "openai-completions",
+          models: [{ id: "scripted", input: ["text"], contextWindow: 128000, maxTokens: 4096 }],
+        },
+      },
+    }),
+  );
+  let runtime!: AgentSessionRuntime;
+  const driver = new PiSdkDriver({
+    agentDir,
+    catalogFilePath: join(root, "catalogs.json"),
+    createAgentSessionRuntimeImpl: async (options) => {
+      runtime = await createAgentSessionRuntimeWithNpmFallback({ ...options, tools: [] });
+      runtime.session.agent.streamFunction = streamFunction;
+      return runtime;
+    },
+  });
+  const { ref } = await driver.createSession(
+    { workspaceId: "ws", path: cwd },
+    { initialModel: { provider: "hidden-message-test", modelId: "scripted" } },
+  );
+  const events: SessionDriverEvent[] = [];
+  driver.subscribe(ref, (event) => {
+    events.push(event);
+  });
+  t.after(() => driver.closeSession(ref));
+  return { driver, ref, events, session: () => runtime.session };
+}
+
+test("an idle session runs a hidden-message turn with normal run bookkeeping", async (t) => {
+  let calls = 0;
+  const { driver, ref, events, session } = await fixture(t, (model) => {
+    calls += 1;
+    return reply(model, "[静默]");
+  });
+
+  await driver.sendHiddenMessage(ref, { customType: "pi-gui.steward-event", text: "HIDDEN_EVENT" });
+
+  assert.equal(calls, 1);
+  for (let i = 0; i < 50 && !events.some((event) => event.type === "runCompleted"); i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  const custom = session().messages.find((message) => message.role === "custom");
+  assert.ok(custom, "the hidden message is in the model context");
+  assert.equal((custom as { display?: boolean }).display, false);
+  assert.ok(events.some((event) => event.type === "runCompleted"), "the turn completes like a send");
+  const updates = events.filter((event) => event.type === "sessionUpdated");
+  assert.ok(updates.some((event) => event.snapshot.status === "running"));
+  // Hidden context is not something the user said, so it never becomes the thread preview.
+  assert.ok(updates.every((event) => !event.snapshot.preview?.includes("HIDDEN_EVENT")));
+});
+
+test("a busy session refuses hidden messages instead of queueing them where Stop would drop them", async (t) => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  let calls = 0;
+  const { driver, ref, session } = await fixture(t, (model) => {
+    calls += 1;
+    return reply(model, "OK", calls === 1 ? gate : undefined);
+  });
+
+  const userTurn = driver.sendUserMessage(ref, { text: "start" });
+  while (!session().isStreaming) await new Promise((resolve) => setImmediate(resolve));
+
+  await assert.rejects(
+    driver.sendHiddenMessage(ref, { customType: "pi-gui.steward-event", text: "HIDDEN_EVENT" }),
+    (error: unknown) => (error as { code?: string }).code === "SESSION_BUSY",
+  );
+  release();
+  await userTurn;
+  assert.equal(calls, 1);
+  assert.equal(
+    session().messages.some((message) => message.role === "custom"),
+    false,
+    "nothing was left in pi's own queue",
+  );
+});

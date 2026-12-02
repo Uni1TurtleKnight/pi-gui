@@ -16,10 +16,9 @@ export function stewardVisibleTimeline(
     const text = item.text.trim();
     if (item.role === "assistant") {
       // 流式输出时 "[静默]" 是一个字一个字出来的，前缀也一并隐藏，避免闪一下。
-      return !(text.length > 0 && STEWARD_SILENT_MARKER.startsWith(text)) && text !== STEWARD_SILENT_MARKER;
+      return !(text.length > 0 && STEWARD_SILENT_MARKER.startsWith(text));
     }
-    // 隐藏通道不可用时事件会退回成普通消息，同样不显示。
-    if (item.role === "user") return !text.startsWith("[总管事件");
+    // 事件走 display:false 的隐藏消息，本来就不在这里；你自己的话一律照原样显示。
     return true;
   });
 }

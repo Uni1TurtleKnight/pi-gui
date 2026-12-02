@@ -297,12 +297,22 @@ export default function App() {
   });
   const timelineRows = useMemo(
     () =>
-      buildDisplayTimelineItems(visibleTimeline, {
-        lastTurnRunning: selectedSessionRunning,
-        runningSince: selectedSessionRunning ? selectedSession?.runningSince : undefined,
-        turnChanges: turnChanges.turns,
-      }),
-    [visibleTimeline, selectedSessionRunning, selectedSession?.runningSince, turnChanges.turns],
+      {
+        const rows = buildDisplayTimelineItems(visibleTimeline, {
+          lastTurnRunning: selectedSessionRunning,
+          runningSince: selectedSessionRunning ? selectedSession?.runningSince : undefined,
+          turnChanges: turnChanges.turns,
+        });
+        // 总管的后台回合没有可见的起点，耗时标记会算到前一次你说话的回合上，干脆不画。
+        return isStewardThread ? rows.filter((row) => row.kind !== "turn-marker") : rows;
+      },
+    [
+      visibleTimeline,
+      isStewardThread,
+      selectedSessionRunning,
+      selectedSession?.runningSince,
+      turnChanges.turns,
+    ],
   );
   const viewport = useTimelineViewport({
     sessionKey: selectedSessionKey,

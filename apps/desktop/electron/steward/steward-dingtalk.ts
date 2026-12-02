@@ -41,7 +41,7 @@ export interface DingTalkSweepResult {
   readonly complete: boolean;
 }
 
-const MAX_TARGET_CONVERSATIONS = 20;
+const MAX_TARGET_CONVERSATIONS = 50;
 const MAX_MESSAGES_PER_CONVERSATION = 100;
 
 export function resolveDwsBin(configured?: string): string | undefined {
@@ -125,6 +125,8 @@ export async function sweepDingTalk(input: {
     }
   }
   if (targets.length > MAX_TARGET_CONVERSATIONS) {
+    // 没读到的会话不能当作读完，游标留在原处，下一轮（已读的按 id 去重）再读。
+    complete = false;
     errors.push(`本轮有 ${targets.length} 个会话要读，只读了前 ${MAX_TARGET_CONVERSATIONS} 个。`);
   }
 
@@ -143,6 +145,10 @@ export async function sweepDingTalk(input: {
           `--max-items=${MAX_MESSAGES_PER_CONVERSATION}`,
         ]),
       );
+      if (result.complete === false || result.truncated === true) {
+        complete = false;
+        errors.push(`${target.name}：消息超过 ${MAX_MESSAGES_PER_CONVERSATION} 条，本轮没读完。`);
+      }
       for (const raw of asArray(result.messages).map(asRecord)) {
         const message = toMessage(raw, target, selfUserId);
         if (message && !seen.has(message.messageId)) {
@@ -161,7 +167,14 @@ export async function sweepDingTalk(input: {
     const mentions = asRecord(
       await input.run(["chat", "+at-me", `--days=${days}`, "--page-all", "--max-items=100"]),
     );
-    for (const raw of asArray(mentions.items).map(asRecord)) {
+    // 结果按时间倒序；还有下一页且最旧一条仍在窗口内，说明窗口里的 @我 没取全。
+    const items = asArray(mentions.items).map(asRecord);
+    const oldest = items.length > 0 ? parseDingTalkTime(asString(items.at(-1)!.time)) : undefined;
+    if ((mentions.hasMore === true || mentions.truncated === true) && oldest && Date.parse(oldest) >= input.start.getTime()) {
+      complete = false;
+      errors.push("@我：窗口内超过 100 条，本轮没读完。");
+    }
+    for (const raw of items) {
       const conversation = asRecord(raw.conversation);
       const message = toMessage(
         { ...raw, createTime: raw.time },

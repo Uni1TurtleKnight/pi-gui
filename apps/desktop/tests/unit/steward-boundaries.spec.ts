@@ -88,7 +88,12 @@ async function setup(
       deliveries.push(t);
     },
   };
-  const owner = new StewardOwner(host, { dataDir: dir, now: () => m.now, dwsRunner: opts.run });
+  const owner = new StewardOwner(host, {
+    dataDir: dir,
+    now: () => m.now,
+    dwsRunner: opts.run,
+    runEndGraceMs: 10,
+  });
   owners.push(owner);
   await owner.start();
   if (opts.open !== false) await owner.openSteward();
@@ -105,8 +110,8 @@ async function setup(
     listener?.({ type, sessionRef: ref, snapshot, runId });
   return { owner, raw, dir, host, m, intercept, delays, flush, fire, deliveries };
 }
-function notice(raw: any, id = "QA") {
-  raw.enqueue({ kind: "notice", text: id });
+function notice(raw: any, id = "QA"): Promise<void> {
+  return raw.enqueue({ kind: "notice", text: id });
 }
 const cursor = (o: StewardOwner) => o.snapshotState().dingtalk.cursor;
 
@@ -242,100 +247,91 @@ test("missing dws only notifies once across repeated interval", async () => {
   expect(t.raw.pending).toHaveLength(1);
   expect(t.owner.snapshotState().dingtalk.lastError).toBe("dws-missing");
 });
-test("busy merges until exactly 10 minutes; successful idle run releases early", async () => {
+test("busy steward holds events; they go out together once it is idle", async () => {
   const t = await setup();
   t.intercept();
   t.m.running = true;
-  const original = Date.now;
-  let n = original();
-  try {
-    Date.now = () => n;
-    notice(t.raw, "one");
-    notice(t.raw, "two");
-    n += 599999;
-    await t.flush();
-    expect(t.deliveries).toHaveLength(0);
-    n++;
-    await t.flush();
-    expect(t.deliveries).toHaveLength(1);
-    for (const v of ["one", "two"]) expect(t.deliveries[0]).toContain(v);
-    notice(t.raw, "three");
-    t.fire("runCompleted", st, {});
-    expect(t.delays.at(-1)).toBe(1000);
-    t.m.running = false;
-    await t.flush();
-    expect(t.deliveries).toHaveLength(2);
-  } finally {
-    Date.now = original;
-  }
+  await notice(t.raw, "one");
+  await notice(t.raw, "two");
+  await t.flush();
+  expect(t.deliveries).toHaveLength(0);
+  expect(t.delays.at(-1)).toBe(30000);
+  t.m.running = false;
+  await t.flush();
+  expect(t.deliveries).toHaveLength(1);
+  for (const v of ["one", "two"]) expect(t.deliveries[0]).toContain(v);
+  expect(t.raw.pending).toEqual([]);
+  await notice(t.raw, "three");
+  t.fire("runCompleted", st, {});
+  expect(t.delays.at(-1)).toBe(1000);
 });
-test("single failed batch: initial delivery + exactly three exponential retries", async () => {
+test("failed delivery keeps the batch, backs off with a cap and notifies once", async () => {
   const t = await setup();
   t.intercept();
+  const notes: string[] = [];
+  t.owner.setNotifier((_ref, _title, body) => notes.push(body));
   let calls = 0;
   t.host.deliverBackgroundInstruction = async () => {
     calls++;
     throw Error("synthetic delivery fail");
   };
-  notice(t.raw);
-  for (let i = 0; i < 5; i++) await t.flush();
-  expect(calls).toBe(4);
-  expect(t.delays.slice(1)).toEqual([60000, 120000, 240000]);
-  expect(t.raw.pending).toEqual([]);
+  await notice(t.raw);
+  for (let i = 0; i < 8; i++) await t.flush();
+  expect(calls).toBe(8);
+  expect(t.delays.slice(1)).toEqual([60000, 120000, 240000, 480000, 960000, 1800000, 1800000, 1800000]);
+  expect(t.raw.pending).toHaveLength(1);
+  expect(notes).toHaveLength(1);
 });
-test("failed run dual events counted once; three attempts then stop", async () => {
+test("SESSION_BUSY refusal is retried soon and not counted as a failure", async () => {
   const t = await setup();
   t.intercept();
-  const original = Date.now;
-  let n = original();
-  try {
-    Date.now = () => n;
-    notice(t.raw);
-    await t.flush();
-    for (let i = 0; i < 4; i++) {
-      t.fire("runFailed", st, {}, "r" + i);
-      t.fire("runCompleted", st, { lastRunOutcome: "failed" }, "r" + i);
-      expect(t.raw.pending).toHaveLength(i === 3 ? 0 : 1);
-      n += 60000 * 2 ** i;
-      await t.flush();
+  t.host.deliverBackgroundInstruction = async () => {
+    throw Object.assign(Error("busy"), { code: "SESSION_BUSY" });
+  };
+  await notice(t.raw);
+  await t.flush();
+  await t.flush();
+  expect(t.delays.slice(1)).toEqual([30000, 30000]);
+  expect(t.raw.deliveryFailures).toBe(0);
+  expect(t.raw.pending).toHaveLength(1);
+});
+test("an event turn that fails keeps the batch for retry; a later success clears it", async () => {
+  const t = await setup();
+  t.intercept();
+  let fail = true;
+  t.host.deliverBackgroundInstruction = async (_: unknown, text: string) => {
+    t.deliveries.push(text);
+    if (fail) {
+      t.fire("runFailed", st, {}, "r1");
+      t.fire("runCompleted", st, { lastRunOutcome: "failed" }, "r1");
     }
-    expect(t.delays.slice(1)).toEqual([60000, 120000, 240000]);
-  } finally {
-    Date.now = original;
-  }
-});
-test("same run ID remains deduplicated if second failure callback is delayed", async () => {
-  const t = await setup();
-  t.intercept();
-  const o = Date.now;
-  let n = o();
-  try {
-    Date.now = () => n;
-    notice(t.raw);
-    await t.flush();
-    t.fire("runFailed", st, {}, "same");
-    n += 5001;
-    t.fire("runCompleted", st, { lastRunOutcome: "failed" }, "same");
-    expect(t.raw.pending).toHaveLength(1);
-  } finally {
-    Date.now = o;
-  }
+  };
+  await notice(t.raw);
+  await t.flush();
+  expect(t.raw.pending).toHaveLength(1);
+  expect(t.delays.at(-1)).toBe(60000);
+  fail = false;
+  await t.flush();
+  expect(t.deliveries).toHaveLength(2);
+  expect(t.raw.pending).toEqual([]);
 });
 test("watched: queued completion ignored, reminds only once until next running event", async () => {
   const t = await setup();
   await t.owner.upsertItemToolResult({ title: "x", watchThreadIds: ["manual"] });
   const link = () => t.owner.snapshotState().items[0].threads[0];
   t.fire("runCompleted", manual, { queuedMessages: [{}] });
+  await t.owner.whenSettled();
   expect(link().waitingSince).toBeUndefined();
   t.fire("runCompleted", manual, {});
+  await t.owner.whenSettled();
   t.m.now = new Date(+wednesday + 30 * 60000);
   await t.owner.tick();
   await t.owner.tick();
   expect(t.raw.pending).toHaveLength(1);
   expect(link().remindedAt).toBeTruthy();
   t.fire("sessionUpdated", manual, { status: "running" });
+  await t.owner.whenSettled();
   expect([link().waitingSince, link().remindedAt]).toEqual([undefined, undefined]);
-  await t.raw.saveTail;
 });
 test("direct non-steward invocation denied for all four tools; stop self denied", async () => {
   let invoked = 0;
@@ -452,7 +448,7 @@ test("continuous enqueues must not move next flush past oldest + 10min", async (
     Date.now = () => n;
     for (let i = 0; i <= 10; i++) {
       if (i > 0) expect(due).toBeGreaterThanOrEqual(n);
-      notice(t.raw, "tick" + i);
+      await notice(t.raw, "tick" + i);
       n += 60000;
     }
     expect(due - start).toBeLessThanOrEqual(600000);

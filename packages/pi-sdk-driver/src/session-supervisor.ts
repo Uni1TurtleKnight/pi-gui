@@ -201,7 +201,11 @@ export interface SyncWorkspaceResult {
 }
 
 /** A send as the supervisor runs it; only a direct send revives an archived thread. */
-type SendInput = SessionMessageInput & { readonly revivesArchived?: boolean };
+type SendInput = SessionMessageInput & {
+  readonly revivesArchived?: boolean;
+  /** Sends the text as model-only context (`display: false`) of this custom type, not as a user prompt. */
+  readonly hiddenCustomType?: string;
+};
 
 interface ManagedSessionRecord {
   ref: SessionRef;
@@ -1082,11 +1086,12 @@ export class SessionSupervisor {
   }
 
   /**
-   * Sends model-only context (`display: false`) that starts a turn when idle and queues as a
-   * follow-up while busy. Waits for pending reloads first, like a user send: a new session
-   * resolves its model only after extensions register their providers, and a turn started
-   * before that runs with no model. Resolves once pi has the message, not when the turn ends;
-   * a turn that fails reports through the usual runFailed event.
+   * Starts a turn on an idle session with model-only context (`display: false`), through the
+   * same bookkeeping as a user prompt: pending reloads settle first (a new session resolves its
+   * model only after extensions register providers), then runId, running status, Stop and
+   * runFailed behave as for a send. Busy sessions are refused with code SESSION_BUSY rather than
+   * queued: pi keeps queued custom messages outside the driver's queue, where Stop or a queue
+   * edit would drop them silently. Resolves when the turn ends, like sendUserMessage.
    */
   async sendHiddenMessage(
     sessionRef: SessionRef,
@@ -1094,26 +1099,29 @@ export class SessionSupervisor {
   ): Promise<void> {
     const record = await this.ensureRecord(sessionRef);
     record.sendsSettling += 1;
+    let sending: Promise<void>;
     try {
       await this.settleReloadsBeforeSend(record);
+      if (isRecordBusy(record) || record.queuedMessages.length > 0) {
+        throw Object.assign(new Error("Session is busy; hidden messages start only on an idle session."), {
+          code: "SESSION_BUSY",
+        });
+      }
+      record.queuedStartFailed = false;
+      sending = this.sendReadyMessage(record, {
+        text: message.text,
+        hiddenCustomType: message.customType,
+      });
     } finally {
       record.sendsSettling -= 1;
     }
-    const session = this.requireSession(record);
-    void session
-      .sendCustomMessage(
-        { customType: message.customType, content: message.text, display: false },
-        { triggerTurn: true, deliverAs: "followUp" },
-      )
-      .catch((error: unknown) => {
-        console.warn(`[pi-sdk-driver] hidden message failed for ${sessionKey(record.ref)}:`, error);
-      });
+    return sending;
   }
 
   /** Synchronous until the session counts as busy (promptStarting, or a command running). */
   private async sendReadyMessage(record: ManagedSessionRecord, input: SendInput): Promise<void> {
     const session = this.requireSession(record);
-    const isExtensionCommand = this.isExtensionCommand(session, input.text);
+    const isExtensionCommand = !input.hiddenCustomType && this.isExtensionCommand(session, input.text);
     if (input.extensionCommandOnly && !isExtensionCommand) {
       throw new Error(`${input.text.trim().split(/\s/, 1)[0]} is not an extension command`);
     }
@@ -1159,8 +1167,8 @@ export class SessionSupervisor {
     // archived the thread while it ran.
     if (input.revivesArchived && !isExtensionCommand) record.archivedAt = undefined;
     record.config = deriveSessionConfig(session.sessionManager);
-    // A card button's command is not something the user said, so it leaves the preview.
-    if (!input.extensionCommandOnly) record.preview = truncate(input.text);
+    // A card button's command, or hidden context, is not something the user said, so it leaves the preview.
+    if (!input.extensionCommandOnly && !input.hiddenCustomType) record.preview = truncate(input.text);
     try {
       await this.persistSnapshot(record);
       await this.emit(record, sessionUpdatedEvent(record));
@@ -1234,10 +1242,17 @@ export class SessionSupervisor {
         });
       } else {
         try {
-          await session.prompt(promptText, {
-            ...(images && images.length > 0 ? { images } : {}),
-            source: "interactive",
-          });
+          if (input.hiddenCustomType) {
+            await session.sendCustomMessage(
+              { customType: input.hiddenCustomType, content: promptText, display: false },
+              { triggerTurn: true },
+            );
+          } else {
+            await session.prompt(promptText, {
+              ...(images && images.length > 0 ? { images } : {}),
+              source: "interactive",
+            });
+          }
         } finally {
           record.promptStarting = false;
           if (record.abortOnRunStart) {
