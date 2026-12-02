@@ -53,6 +53,8 @@ export interface StewardDingTalkState {
   readonly cursor?: string;
   /** 最近已交给总管的消息 id，游标没前进时重读同一窗口，靠它去重。 */
   readonly seenMessageIds?: readonly string[];
+  /** 游标没前进期间已经读完的会话（conversationId → 读到的时间），下一轮跳过它们接着读剩下的。 */
+  readonly partialReadThrough?: Readonly<Record<string, string>>;
   readonly selfUserId?: string;
   readonly lastSweepAt?: string;
   readonly lastError?: string;
@@ -75,6 +77,8 @@ export interface StewardState {
   /** 每个摘要时段最后一次触发的本地日期，防止同一天重复触发。 */
   readonly digests: Readonly<Record<string, string>>;
   readonly pendingEvents?: readonly StewardPendingEvent[];
+  /** 待投事件超上限时累计丢掉的条数，送达时告诉总管后清零。 */
+  readonly droppedEventCount?: number;
   /** 总管派出的任务卡住等你（被中断、没给出回复、弹框等你操作），按 `workspaceId:sessionId` 记。 */
   readonly taskWaits?: Readonly<Record<string, StewardTaskWait>>;
 }

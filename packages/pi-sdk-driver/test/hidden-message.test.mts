@@ -97,8 +97,12 @@ test("an idle session runs a hidden-message turn with normal run bookkeeping", a
     return reply(model, "[静默]");
   });
 
-  await driver.sendHiddenMessage(ref, { customType: "pi-gui.steward-event", text: "HIDDEN_EVENT" });
+  const outcome = await driver.sendHiddenMessage(ref, {
+    customType: "pi-gui.steward-event",
+    text: "HIDDEN_EVENT",
+  });
 
+  assert.equal(outcome, "completed", "the turn reports its own outcome");
   assert.equal(calls, 1);
   for (let i = 0; i < 50 && !events.some((event) => event.type === "runCompleted"); i += 1) {
     await new Promise((resolve) => setTimeout(resolve, 10));
@@ -136,5 +140,55 @@ test("a busy session refuses hidden messages instead of queueing them where Stop
     session().messages.some((message) => message.role === "custom"),
     false,
     "nothing was left in pi's own queue",
+  );
+});
+
+test("Stop during a hidden-message turn reports stopped, not the previous turn's outcome", async (t) => {
+  let calls = 0;
+  let started!: () => void;
+  const running = new Promise<void>((resolve) => (started = resolve));
+  const { driver, ref } = await fixture(t, (model, _context, options) => {
+    calls += 1;
+    if (calls === 1) return reply(model, "first turn done");
+    started();
+    // Answers only once Stop aborts the request, as a real provider stream does.
+    const stream = createAssistantMessageEventStream();
+    const aborted = {
+      role: "assistant" as const,
+      content: [],
+      api: model.api,
+      provider: model.provider,
+      model: model.id,
+      usage: {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: "aborted" as const,
+      timestamp: Date.now(),
+    };
+    options?.signal?.addEventListener("abort", () => {
+      stream.push({ type: "start", partial: aborted });
+      stream.push({ type: "error", reason: "aborted", error: aborted });
+    });
+    return stream;
+  });
+  await driver.sendUserMessage(ref, { text: "earlier turn" });
+
+  const outcome = driver.sendHiddenMessage(ref, { customType: "pi-gui.steward-event", text: "HIDDEN_EVENT" });
+  await running;
+  await driver.cancelCurrentRun(ref);
+  assert.equal(await outcome, "stopped");
+});
+
+test("an archived session refuses hidden messages", async (t) => {
+  const { driver, ref } = await fixture(t, (model) => reply(model, "OK"));
+  await driver.archiveSession(ref);
+  await assert.rejects(
+    driver.sendHiddenMessage(ref, { customType: "pi-gui.steward-event", text: "HIDDEN_EVENT" }),
+    (error: unknown) => (error as { code?: string }).code === "SESSION_ARCHIVED",
   );
 });

@@ -224,7 +224,7 @@ test.describe("steward owner", () => {
       resolveThreadRef: (threadId) => (threadId === "manual" ? manualRef : undefined),
     };
     const { run } = fakeDws();
-    const owner = new StewardOwner(host, { dataDir, dwsRunner: run, now, runEndGraceMs: 10 });
+    const owner = new StewardOwner(host, { dataDir, dwsRunner: run, now });
     await owner.start();
     // 只保留事件订阅，定时器由测试手动 tick。
     const raw = owner as unknown as { firstTickTimer?: NodeJS.Timeout; tickTimer?: NodeJS.Timeout };
@@ -274,7 +274,7 @@ test.describe("steward owner", () => {
   test("events go through the hidden channel when registered; child notices are logged", async () => {
     const { owner, delivered, dataDir } = await setup(() => new Date(2026, 11, 2, 23, 0));
     const hidden: string[] = [];
-    (owner as unknown as { host: { sendHiddenMessage: (ref: SessionRef, text: string) => Promise<void> } }).host.sendHiddenMessage = async (_ref, text) => { hidden.push(text); };
+    (owner as unknown as { host: { sendHiddenMessage: (ref: SessionRef, text: string) => Promise<string> } }).host.sendHiddenMessage = async (_ref, text) => { hidden.push(text); return "completed"; };
     owner.deliverInternalNotice('[Child thread completed] "查对账" (child-1)\nRead its result with read_thread("child-1").');
     await expect.poll(() => hidden.length).toBe(1);
     expect(delivered).toEqual([]);
@@ -348,7 +348,7 @@ test.describe("steward timeline", () => {
       message("assistant", "[静", "streaming"),
     ];
     // 事件本身走隐藏消息不会出现在这里；用户自己发的同样开头的话照常显示。
-    expect(stewardVisibleTimeline(items).map((item) => (item as { text: string }).text)).toEqual([
+    expect(stewardVisibleTimeline(items, { running: true }).map((item) => (item as { text: string }).text)).toEqual([
       "今天还有什么没收尾？",
       "还有 2 项没收尾",
       "[总管事件 · 1 条 · 12-2 10:00]\n...",

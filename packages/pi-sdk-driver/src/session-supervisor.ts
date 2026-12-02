@@ -1090,18 +1090,28 @@ export class SessionSupervisor {
    * same bookkeeping as a user prompt: pending reloads settle first (a new session resolves its
    * model only after extensions register providers), then runId, running status, Stop and
    * runFailed behave as for a send. Busy sessions are refused with code SESSION_BUSY rather than
-   * queued: pi keeps queued custom messages outside the driver's queue, where Stop or a queue
-   * edit would drop them silently. Resolves when the turn ends, like sendUserMessage.
+   * queued (pi keeps queued custom messages outside the driver's queue, where Stop or a queue
+   * edit would drop them silently), and archived ones with SESSION_ARCHIVED.
+   *
+   * Resolves when the turn ends with that turn's own outcome, read from the replies after this
+   * message: "completed" only when the model finished answering it; "stopped" when Stop ended
+   * it; "failed"/"incomplete" otherwise, including when the message never reached the session.
+   * Callers that need delivery to be durable should treat anything but "completed" as not done.
    */
   async sendHiddenMessage(
     sessionRef: SessionRef,
     message: { readonly customType: string; readonly text: string },
-  ): Promise<void> {
+  ): Promise<SessionRunOutcome> {
     const record = await this.ensureRecord(sessionRef);
     record.sendsSettling += 1;
     let sending: Promise<void>;
     try {
       await this.settleReloadsBeforeSend(record);
+      if (record.archivedAt) {
+        throw Object.assign(new Error("Session is archived; hidden messages are not delivered."), {
+          code: "SESSION_ARCHIVED",
+        });
+      }
       if (isRecordBusy(record) || record.queuedMessages.length > 0) {
         throw Object.assign(new Error("Session is busy; hidden messages start only on an idle session."), {
           code: "SESSION_BUSY",
@@ -1115,7 +1125,8 @@ export class SessionSupervisor {
     } finally {
       record.sendsSettling -= 1;
     }
-    return sending;
+    await sending;
+    return hiddenMessageOutcome(this.requireSession(record).messages, message);
   }
 
   /** Synchronous until the session counts as busy (promptStarting, or a command running). */
@@ -3992,6 +4003,41 @@ function toDriverEvents(
 }
 
 /** A turn (or the steps before it), a compaction or an extension command is running. */
+/**
+ * The outcome of the turn a hidden message started: the newest copy of that message, then the
+ * last assistant reply before the next user message. The thread's own last outcome would report
+ * an earlier turn when this one was stopped before replying.
+ */
+function hiddenMessageOutcome(
+  messages: readonly unknown[],
+  hidden: { readonly customType: string; readonly text: string },
+): SessionRunOutcome {
+  let index = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i] as { role?: string; customType?: string; content?: unknown };
+    if (message?.role === "custom" && message.customType === hidden.customType && message.content === hidden.text) {
+      index = i;
+      break;
+    }
+  }
+  if (index < 0) return "incomplete";
+  let outcome: SessionRunOutcome = "incomplete";
+  for (let i = index + 1; i < messages.length; i++) {
+    const message = messages[i] as { role?: string; stopReason?: string };
+    if (message?.role === "user") break;
+    if (message?.role !== "assistant") continue;
+    outcome =
+      message.stopReason === "stop"
+        ? "completed"
+        : message.stopReason === "aborted"
+          ? "stopped"
+          : message.stopReason === "error"
+            ? "failed"
+            : "incomplete";
+  }
+  return outcome;
+}
+
 function isRecordBusy(record: ManagedSessionRecord): boolean {
   return (
     record.runningRunId !== undefined ||

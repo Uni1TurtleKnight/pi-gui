@@ -59,7 +59,7 @@ async function setup(
     sessionFromState: (r: any) => ({
       id: r.sessionId,
       title: r.sessionId,
-      status: r === manual || m.running ? "running" : "idle",
+      status: r.sessionId === manual.sessionId || m.running ? "running" : "idle",
       archivedAt: m.archived ? "archived" : undefined,
     }),
     driver: {
@@ -88,12 +88,7 @@ async function setup(
       deliveries.push(t);
     },
   };
-  const owner = new StewardOwner(host, {
-    dataDir: dir,
-    now: () => m.now,
-    dwsRunner: opts.run,
-    runEndGraceMs: 10,
-  });
+  const owner = new StewardOwner(host, { dataDir: dir, now: () => m.now, dwsRunner: opts.run });
   owners.push(owner);
   await owner.start();
   if (opts.open !== false) await owner.openSteward();
@@ -295,24 +290,29 @@ test("SESSION_BUSY refusal is retried soon and not counted as a failure", async 
   expect(t.raw.deliveryFailures).toBe(0);
   expect(t.raw.pending).toHaveLength(1);
 });
-test("an event turn that fails keeps the batch for retry; a later success clears it", async () => {
+test("only a completed turn dequeues; failed retries with backoff, stopped waits for the next trigger", async () => {
   const t = await setup();
   t.intercept();
-  let fail = true;
-  t.host.deliverBackgroundInstruction = async (_: unknown, text: string) => {
-    t.deliveries.push(text);
-    if (fail) {
-      t.fire("runFailed", st, {}, "r1");
-      t.fire("runCompleted", st, { lastRunOutcome: "failed" }, "r1");
-    }
+  const outcomes = ["failed", "stopped", "completed"];
+  const sent: string[] = [];
+  t.host.sendHiddenMessage = async (_: unknown, text: string) => {
+    sent.push(text);
+    return outcomes.shift();
   };
-  await notice(t.raw);
+  await notice(t.raw, "first");
   await t.flush();
   expect(t.raw.pending).toHaveLength(1);
   expect(t.delays.at(-1)).toBe(60000);
-  fail = false;
+  const delaysBeforeStop = t.delays.length;
   await t.flush();
-  expect(t.deliveries).toHaveLength(2);
+  // 你按了停止：不排重试定时，事件留着。
+  expect(t.raw.pending).toHaveLength(1);
+  expect(t.delays.length).toBe(delaysBeforeStop);
+  // 新事件到来时一起送出去。
+  await notice(t.raw, "second");
+  await t.flush();
+  expect(sent.at(-1)).toContain("first");
+  expect(sent.at(-1)).toContain("second");
   expect(t.raw.pending).toEqual([]);
 });
 test("watched: queued completion ignored, reminds only once until next running event", async () => {

@@ -267,8 +267,11 @@ export default function App() {
   const isStewardThread =
     Boolean(snapshot?.stewardSessionKey) && snapshot?.stewardSessionKey === selectedSessionKey;
   const visibleTimeline = useMemo(
-    () => (isStewardThread ? stewardVisibleTimeline(pins.timeline) : pins.timeline),
-    [isStewardThread, pins.timeline],
+    () =>
+      isStewardThread
+        ? stewardVisibleTimeline(pins.timeline, { running: selectedSession?.status === "running" })
+        : pins.timeline,
+    [isStewardThread, pins.timeline, selectedSession?.status],
   );
   const scheduledOrigins = useMemo(() => {
     if (!snapshot || !selectedWorkspace || !selectedSession) {

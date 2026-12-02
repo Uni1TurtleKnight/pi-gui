@@ -7,6 +7,7 @@ import type {
   CreateSessionOptions,
   SessionDriverEvent,
   SessionRef,
+  SessionRunOutcome,
   SessionSnapshot,
   WorkspaceRef,
 } from "@pi-gui/session-driver";
@@ -59,7 +60,6 @@ const FIRST_SWEEP_LOOKBACK_MS = 2 * 3600_000;
 const RETRY_BASE_MS = 60_000;
 const MAX_RETRY_DELAY_MS = 30 * 60_000;
 const BUSY_RETRY_MS = 30_000;
-const RUN_END_GRACE_MS = 5_000;
 const GIVE_UP_NOTICE_AFTER = 3;
 const MAX_SEEN_MESSAGE_IDS = 5000;
 /** 待投事件上限；超出时丢最旧的并留一条说明，防止总管长期不可用时账本无限增长。 */
@@ -84,8 +84,11 @@ export interface StewardOwnerHost {
   /** 你的默认模型。总管常被后台事件唤起，等不到你第一次发消息时才定模型。 */
   defaultModel?(): { readonly provider: string; readonly modelId: string; readonly thinkingLevel?: string } | undefined;
   setSessionModel?(sessionRef: SessionRef, provider: string, modelId: string): Promise<unknown>;
-  /** 以 display:false 的自定义消息在空闲会话上开一轮，等这一轮结束；忙时以 code SESSION_BUSY 拒绝。 */
-  sendHiddenMessage?(sessionRef: SessionRef, text: string): Promise<void>;
+  /**
+   * 以 display:false 的自定义消息在空闲会话上开一轮，等这一轮结束并返回它自己的结果；
+   * 忙时以 code SESSION_BUSY、已归档时以 SESSION_ARCHIVED 拒绝。
+   */
+  sendHiddenMessage?(sessionRef: SessionRef, text: string): Promise<SessionRunOutcome>;
   refreshState(options?: RefreshStateOptions): Promise<DesktopAppState>;
   setSessionPinned(sessionRef: SessionRef, pinned: boolean): Promise<DesktopAppState>;
   selectSession(sessionRef: SessionRef): Promise<DesktopAppState>;
@@ -108,8 +111,6 @@ export interface StewardOwnerOptions {
   /** 测试注入；默认按配置或 PATH 找 dws。 */
   readonly dwsRunner?: DwsRunner;
   readonly now?: () => Date;
-  /** 发送返回后最多等多久等这一轮的结束事件；测试替身不发事件，用小值。 */
-  readonly runEndGraceMs?: number;
 }
 
 export class StewardOwner {
@@ -127,8 +128,6 @@ export class StewardOwner {
   private flushing = false;
   private ticking = false;
   private deliveryFailures = 0;
-  /** 送事件那一轮的结束信号：driver 在发送返回之后才异步发 runCompleted，要等它判成败。 */
-  private runEnd: ((failed: boolean) => void) | undefined;
   private notifiedGiveUp = false;
   private mutateTail: Promise<void> = Promise.resolve();
   private notifier: ((sessionRef: SessionRef, title: string, body: string) => void) | undefined;
@@ -270,20 +269,6 @@ export class StewardOwner {
     await this.enqueue({ kind: "notice", text }, true);
   }
 
-  private async sendToSteward(steward: SessionRef, text: string): Promise<void> {
-    // 老的总管线程可能从没定过模型（创建后还没人发过消息），先补上默认模型再唤起。
-    const config = this.host.sessionFromState(steward)?.config;
-    const fallback = this.host.defaultModel?.();
-    if (!config?.provider && fallback && this.host.setSessionModel) {
-      await this.host.setSessionModel(steward, fallback.provider, fallback.modelId);
-    }
-    if (this.host.sendHiddenMessage) {
-      await this.host.sendHiddenMessage(steward, text);
-      return;
-    }
-    await this.host.deliverBackgroundInstruction(steward, text);
-  }
-
   /* ── 工具 ─────────────────────────────────────────────── */
 
   async listItemsToolResult(input: {
@@ -324,7 +309,17 @@ export class StewardOwner {
           },
           this.now(),
         );
-        return result.state;
+        // 开始盯的时候会话已经停着，说明它已经在等你，从现在开始计时；不必等它再跑完一轮。
+        const at = this.now().toISOString();
+        return threads
+          .filter((link) => link.relation === "watched" && this.host.sessionFromState(link)?.status === "idle")
+          .reduce(
+            (state, ref) =>
+              updateThreadLinks(state, ref, (link) =>
+                link.relation === "watched" && !link.waitingSince ? { ...link, waitingSince: at } : link,
+              ),
+            result.state,
+          );
       });
       const { item, created } = result!;
       await this.ledger.appendEvent(created ? "item_created" : "item_updated", { item });
@@ -391,10 +386,19 @@ export class StewardOwner {
 
   private handleSessionEvent(event: SessionDriverEvent): void {
     if (this.isStewardSession(event.sessionRef)) {
-      this.handleStewardRunEnd(event);
+      // 总管空下来时把攒着的事件送进去。送事件那一轮的结果由 flush 自己处理；
+      // 已经排了定时（防抖或失败退避）就不打乱它。
+      if (
+        (event.type === "runCompleted" || event.type === "runFailed") &&
+        !this.flushing &&
+        !this.flushTimer &&
+        this.pending.length > 0
+      ) {
+        this.scheduleFlush(1_000);
+      }
       return;
     }
-    // 先按事件类型过滤，高频的流式事件不走后面的查找。
+    // 先按事件类型过滤，高频的流式事件不进队列。
     if (
       event.type !== "runCompleted" &&
       event.type !== "runFailed" &&
@@ -403,99 +407,17 @@ export class StewardOwner {
     ) {
       return;
     }
-    if (this.isOwnedTask(event.sessionRef)) this.trackTaskWait(event);
-    if (event.type !== "runCompleted" && event.type !== "sessionUpdated") return;
-    const links = findThreadLinks(this.state, event.sessionRef).filter(
-      ({ link }) => link.relation === "watched",
-    );
-    if (links.length === 0) return;
+    const stewardTask = Boolean(this.host.isStewardTask?.(event.sessionRef));
     const at = this.now().toISOString();
-    if (event.type === "runCompleted") {
-      if ((event.snapshot.queuedMessages?.length ?? 0) > 0) return;
-      this.mutateInBackground((state) =>
-        updateThreadLinks(state, event.sessionRef, (link) =>
-          link.relation === "watched" ? { ...link, waitingSince: at, remindedAt: undefined } : link,
-        ),
-      );
-    } else if (event.snapshot.status === "running") {
-      this.mutateInBackground((state) =>
-        updateThreadLinks(state, event.sessionRef, (link) => ({
-          ...link,
-          waitingSince: undefined,
-          remindedAt: undefined,
-        })),
-      );
-    }
+    // 归属判断、当前等待状态和修改都在同一次串行更新里基于最新账本做，避免和正在保存的修改错开。
+    this.mutateInBackground((state) => applySessionEvent(state, event, stewardTask, at));
   }
 
-  private isOwnedTask(ref: SessionRef): boolean {
+  private isOwnedTask(state: StewardState, ref: SessionRef): boolean {
     return (
       Boolean(this.host.isStewardTask?.(ref)) ||
-      findThreadLinks(this.state, ref).some(({ link }) => link.relation === "owned")
+      findThreadLinks(state, ref).some(({ link }) => link.relation === "owned")
     );
-  }
-
-  /**
-   * 子任务正常完成或失败时，编排层会通知总管；被中断、没给出回复、或弹框等人操作时不会，
-   * 这里记下来，停够时间后提醒总管转告你。
-   */
-  private trackTaskWait(event: SessionDriverEvent): void {
-    const key = `${event.sessionRef.workspaceId}:${event.sessionRef.sessionId}`;
-    const current = this.state.taskWaits?.[key];
-    const setWait = (reason: StewardTaskWait["reason"]) =>
-      this.mutateInBackground((state) => ({
-        ...state,
-        taskWaits: {
-          ...state.taskWaits,
-          [key]: { ...event.sessionRef, reason, waitingSince: this.now().toISOString() },
-        },
-      }));
-    const clearWait = () => {
-      if (!current) return;
-      this.mutateInBackground((state) => withoutTaskWait(state, key));
-    };
-    if (event.type === "hostUiRequest") {
-      const kind = event.request.kind;
-      if ((kind === "confirm" || kind === "input" || kind === "select") && current?.reason !== "dialog") {
-        setWait("dialog");
-      }
-    } else if (event.type === "runCompleted") {
-      if ((event.snapshot.queuedMessages?.length ?? 0) > 0) return;
-      const outcome = event.snapshot.lastRunOutcome;
-      if (outcome === "stopped" || outcome === "incomplete") setWait(outcome);
-      else clearWait();
-    } else if (event.type === "runFailed") {
-      clearWait();
-    } else if (event.type === "sessionUpdated") {
-      const { status, lastRunOutcome } = event.snapshot;
-      if (status === "running") {
-        // 你或总管让它继续跑了。弹框等待期间会话本来就是 running，不能据此清掉。
-        if (current && current.reason !== "dialog") clearWait();
-      } else if (
-        status === "idle" &&
-        (lastRunOutcome === "stopped" || lastRunOutcome === "incomplete") &&
-        !current
-      ) {
-        // Stop 掉的回合 driver 只发 sessionUpdated，不发 runCompleted。
-        setWait(lastRunOutcome);
-      }
-    }
-  }
-
-  /**
-   * 总管自己这一轮结束：送事件的那一轮由 flush 等它结束再判定成败；
-   * 这里只负责在它空下来时把攒着的事件送进去，以及记下送事件那一轮是否失败。
-   */
-  private handleStewardRunEnd(event: SessionDriverEvent): void {
-    if (event.type !== "runCompleted" && event.type !== "runFailed") return;
-    const failed = event.type === "runFailed" || event.snapshot.lastRunOutcome === "failed";
-    if (this.runEnd) {
-      this.runEnd(failed);
-      this.runEnd = undefined;
-      return;
-    }
-    if (this.flushing) return;
-    if (this.pending.length > 0) this.scheduleFlush(1_000);
   }
 
   /* ── 定时检查 ─────────────────────────────────────────── */
@@ -504,41 +426,47 @@ export class StewardOwner {
     if (this.stopped || this.ticking || !this.config?.enabled || !this.liveStewardSession()) return;
     this.ticking = true;
     try {
-      await this.mutateTail;
+      const config = this.config;
       const now = this.now();
-      const wakes = takeDueWakes(this.state, now);
-      const waiting = this.collectWaitingReminders(now, wakes.state);
-      const tasks = this.collectTaskWaits(now);
-      const digests = dueDigestSlots(this.config, this.state.digests, now);
-      const wantsDigest = digests.due.length > 0;
-      const sweep = await this.maybeSweep(now, wantsDigest);
+      // 钉钉巡检是外部调用，先在更新之外做完，只产出要并入的状态和事件。
+      const sweep = await this.maybeSweep(now, dueDigestSlots(config, this.state.digests, now).due.length > 0);
       if (this.stopped) return;
 
-      const events: StewardEvent[] = [
-        ...wakes.due.map((item): StewardEvent => ({ kind: "wake", item })),
-        ...waiting.events,
-        ...tasks.events,
-        ...(sweep?.event ? [sweep.event] : []),
-        ...(wantsDigest
-          ? [{ kind: "digest", slot: digests.due.join("、"), skipped: digests.skipped } as StewardEvent]
-          : []),
-      ];
-
-      // 消费状态（唤醒、提醒、钉钉游标、摘要时段）和待投事件同一次落盘：要么都记下，要么都没变。
-      const today = localDateKey(now);
-      const remindedAt = now.toISOString();
+      let produced: StewardEvent[] = [];
+      let wantsDigest = false;
+      // 唤醒、提醒、子任务等待、钉钉游标、摘要时段和待投事件都基于同一份最新账本算出并一次落盘。
       await this.mutate((state) => {
-        let next = takeDueWakes(state, now).state;
+        const events: StewardEvent[] = [];
+        const wakes = takeDueWakes(state, now);
+        let next = wakes.state;
+        events.push(...wakes.due.map((item): StewardEvent => ({ kind: "wake", item })));
+
+        const waiting = this.collectWaitingReminders(now, next);
+        const remindedAt = now.toISOString();
         next = waiting.reminded.reduce(
           (acc, ref) => updateThreadLinks(acc, ref, (link) => ({ ...link, remindedAt })),
           next,
         );
-        const waits = { ...next.taskWaits };
-        for (const key of tasks.reminded) if (waits[key]) waits[key] = { ...waits[key]!, remindedAt };
-        for (const key of tasks.stale) delete waits[key];
-        next = { ...next, taskWaits: waits };
-        if (sweep) next = { ...next, dingtalk: sweep.dingtalk(next.dingtalk) };
+        events.push(...waiting.events);
+
+        const tasks = this.collectTaskWaits(now, next);
+        if (tasks.reminded.length > 0 || tasks.stale.length > 0) {
+          const waits = { ...next.taskWaits };
+          for (const key of tasks.reminded) if (waits[key]) waits[key] = { ...waits[key]!, remindedAt };
+          for (const key of tasks.stale) delete waits[key];
+          next = { ...next, taskWaits: waits };
+        }
+        events.push(...tasks.events);
+
+        if (sweep) {
+          next = { ...next, dingtalk: sweep.dingtalk(next.dingtalk) };
+          events.push(...sweep.events);
+        }
+
+        const digests = dueDigestSlots(config, next.digests, now);
+        wantsDigest = digests.due.length > 0;
         if (wantsDigest || digests.skipped.length > 0) {
+          const today = localDateKey(now);
           next = {
             ...next,
             digests: {
@@ -547,11 +475,15 @@ export class StewardOwner {
             },
           };
         }
+        if (wantsDigest) {
+          events.push({ kind: "digest", slot: digests.due.join("、"), skipped: digests.skipped });
+        }
+        produced = events;
         return appendPending(next, events);
       });
       if (sweep?.log) void this.ledger.appendEvent(sweep.log.kind, sweep.log.data).catch(() => undefined);
-      if (events.length > 0) {
-        this.scheduleFlushFor(wantsDigest ? 1_000 : this.config.eventDebounceSeconds * 1000);
+      if (produced.length > 0) {
+        this.scheduleFlushFor(wantsDigest ? 1_000 : config.eventDebounceSeconds * 1000);
       }
     } catch (error) {
       console.error("[steward] tick failed", error);
@@ -587,19 +519,18 @@ export class StewardOwner {
   }
 
   /** 到点的子任务等待；已归档、已删除、不再属于总管、或弹框已处理的直接清掉。 */
-  private collectTaskWaits(now: Date): {
-    readonly events: StewardEvent[];
-    readonly reminded: string[];
-    readonly stale: string[];
-  } {
+  private collectTaskWaits(
+    now: Date,
+    state: StewardState,
+  ): { readonly events: StewardEvent[]; readonly reminded: string[]; readonly stale: string[] } {
     const threshold = this.config!.waitingReminderMinutes * 60_000;
     const events: StewardEvent[] = [];
     const reminded: string[] = [];
     const stale: string[] = [];
-    for (const [key, wait] of Object.entries(this.state.taskWaits ?? {})) {
+    for (const [key, wait] of Object.entries(state.taskWaits ?? {})) {
       const session = this.host.sessionFromState(wait);
       const dialogGone = wait.reason === "dialog" && this.host.hasPendingDialog?.(wait) === false;
-      if (!session || session.archivedAt || !this.isOwnedTask(wait) || dialogGone) {
+      if (!session || session.archivedAt || !this.isOwnedTask(state, wait) || dialogGone) {
         stale.push(key);
         continue;
       }
@@ -635,15 +566,16 @@ export class StewardOwner {
       const firstTime = this.state.dingtalk.lastError !== "dws-missing";
       return {
         dingtalk: (current) => ({ ...current, lastSweepAt: sweptAt, lastError: "dws-missing" }),
-        ...(firstTime
-          ? { event: { kind: "notice", text: "## 钉钉巡检\n- ⚠️ 找不到 dws 命令行，钉钉巡检暂停。" } }
-          : {}),
+        events: firstTime
+          ? [{ kind: "notice", text: "## 钉钉巡检\n- ⚠️ 找不到 dws 命令行，钉钉巡检暂停。" }]
+          : [],
       };
     }
 
     this.sweeping = true;
     try {
-      const cursor = this.state.dingtalk.cursor ? Date.parse(this.state.dingtalk.cursor) : undefined;
+      const dingtalk = this.state.dingtalk;
+      const cursor = dingtalk.cursor ? Date.parse(dingtalk.cursor) : undefined;
       const floor = now.getTime() - config.maxLookbackHours * 3600_000;
       const start = new Date(Math.max(cursor ?? now.getTime() - FIRST_SWEEP_LOOKBACK_MS, floor));
       const linked = linkedDingTalkConversations(this.state);
@@ -651,9 +583,10 @@ export class StewardOwner {
         run,
         start,
         end: now,
-        ...(this.state.dingtalk.selfUserId ? { selfUserId: this.state.dingtalk.selfUserId } : {}),
+        ...(dingtalk.selfUserId ? { selfUserId: dingtalk.selfUserId } : {}),
         linkedConversations: linked,
-        seenMessageIds: new Set(this.state.dingtalk.seenMessageIds ?? []),
+        seenMessageIds: new Set(dingtalk.seenMessageIds ?? []),
+        ...(dingtalk.partialReadThrough ? { alreadyRead: dingtalk.partialReadThrough } : {}),
       });
       // 原文先落盘只作资料；重复写入同一条无害，不影响事件是否投递。
       await saveDingTalkInbox(
@@ -668,8 +601,11 @@ export class StewardOwner {
         result.messages.some((message) => !message.fromMe || linked.has(message.conversationId));
       return {
         dingtalk: (current) => ({
-          // 读不完整时游标原地不动，下一轮重读这段窗口，已交出的消息靠 seenMessageIds 去重。
+          // 读不完整时游标原地不动，记住已读完的会话，下一轮接着读剩下的；已交出的消息靠 id 去重。
           ...(result.complete ? { cursor: result.end } : current.cursor ? { cursor: current.cursor } : {}),
+          ...(result.complete
+            ? {}
+            : { partialReadThrough: { ...current.partialReadThrough, ...result.readThrough } }),
           seenMessageIds: [...(current.seenMessageIds ?? []), ...newIds].slice(-MAX_SEEN_MESSAGE_IDS),
           lastSweepAt: sweptAt,
           ...(result.complete ? {} : { lastError: result.errors.join("；") }),
@@ -678,7 +614,7 @@ export class StewardOwner {
             : {}),
         }),
         // 没有要看的内容就不唤醒模型；出摘要时总要把这段增量带上。
-        ...(worthWaking || force ? { event: { kind: "dingtalk", result: compactSweep(result) } } : {}),
+        events: worthWaking || force ? splitSweep(result) : [],
         log: {
           kind: "dingtalk_sweep",
           data: {
@@ -696,7 +632,7 @@ export class StewardOwner {
       // 游标不动，下次从同一位置重读。
       return {
         dingtalk: (current) => ({ ...current, lastSweepAt: sweptAt, lastError: message }),
-        event: { kind: "notice", text: `## 钉钉巡检\n- ⚠️ 本轮失败：${message}` },
+        events: [{ kind: "notice", text: `## 钉钉巡检\n- ⚠️ 本轮失败：${message}` }],
         log: { kind: "dingtalk_sweep_failed", data: { error: message } },
       };
     } finally {
@@ -718,6 +654,7 @@ export class StewardOwner {
 
   private enqueue(event: StewardEvent, urgent = false): Promise<void> {
     const queued = this.mutate((state) => appendPending(state, [event]));
+    // 新事件也会把之前因你按了停止而暂停的事件一起带上。
     this.scheduleFlushFor(urgent ? 1_000 : this.config!.eventDebounceSeconds * 1000);
     return queued;
   }
@@ -739,79 +676,97 @@ export class StewardOwner {
   }
 
   /**
-   * 把待投事件合成一条，只在总管空闲时开一轮送进去，并等这一轮结束：
-   * 送达且这一轮没失败才出队；否则留在队列里退避重试，不丢事件。
+   * 把待投事件合成一条，只在总管空闲时开一轮送进去，并以这一轮自己的结果为准：
+   * 只有“完成”才出队；被你停止的先放着，等下一个新事件或你再和总管说话时一起送；
+   * 失败的退避重试。任何情况都不靠超时猜测成功。
    */
   private async flush(): Promise<void> {
+    // 先占锁再做任何等待，两个 flush 不会同时穿过。
     if (this.stopped || this.flushing) return;
-    await this.mutateTail;
-    const steward = this.liveStewardSession();
-    const batch = this.pending;
-    if (!steward || batch.length === 0) return;
-    if (this.host.sessionFromState(steward)?.status === "running") {
-      // 总管正在跑（你在和它对话）：等它这一轮结束（runCompleted 会再触发），兜底定时再看。
-      this.scheduleFlush(BUSY_RETRY_MS);
-      return;
-    }
-    const text = formatStewardEvents(
-      batch.map((entry) => entry.event as StewardEvent),
-      this.now(),
-    );
-    const ids = new Set(batch.map((entry) => entry.id));
-    const kinds = batch.map((entry) => (entry.event as StewardEvent).kind);
     this.flushing = true;
-    let runFailed = false;
-    const ended = new Promise<void>((resolve) => {
-      this.runEnd = (failed) => {
-        runFailed ||= failed;
-        resolve();
-      };
-    });
-    let outcome: "delivered" | "busy" | "failed" = "delivered";
-    let failure: string | undefined;
+    let next: { readonly delayMs: number } | undefined;
     try {
-      await this.sendToSteward(steward, text);
-      await Promise.race([ended, new Promise((resolve) => setTimeout(resolve, this.options.runEndGraceMs ?? RUN_END_GRACE_MS))]);
-      if (runFailed) {
-        outcome = "failed";
-        failure = "总管处理事件的那一轮失败";
+      await this.mutateTail;
+      const steward = this.liveStewardSession();
+      const batch = this.pending;
+      if (!steward || batch.length === 0) return;
+      if (this.host.sessionFromState(steward)?.status === "running") {
+        // 总管正在跑（你在和它对话）：等它这一轮结束（runCompleted 会再触发），兜底定时再看。
+        next = { delayMs: BUSY_RETRY_MS };
+        return;
       }
-    } catch (error) {
-      outcome = (error as { code?: string }).code === "SESSION_BUSY" ? "busy" : "failed";
-      failure = error instanceof Error ? error.message : String(error);
-    } finally {
-      this.runEnd = undefined;
-      this.flushing = false;
-    }
+      const dropped = this.state.droppedEventCount ?? 0;
+      const events = batch.map((entry) => entry.event as StewardEvent);
+      if (dropped > 0) {
+        events.unshift({
+          kind: "notice",
+          text: `## 积压\n- 总管长时间没能处理事件，累计有 ${dropped} 条较早的事件被丢弃，请结合钉钉原文（inbox/dingtalk）核对。`,
+        });
+      }
+      const text = formatStewardEvents(events, this.now());
+      const ids = new Set(batch.map((entry) => entry.id));
+      const kinds = events.map((event) => event.kind);
 
-    if (outcome === "delivered") {
-      this.deliveryFailures = 0;
-      this.notifiedGiveUp = false;
-      await this.mutate((state) => ({
-        ...state,
-        pendingEvents: (state.pendingEvents ?? []).filter((entry) => !ids.has(entry.id)),
-      })).catch((error: unknown) => console.error("[steward] 出队落盘失败", error));
-      void this.ledger.appendEvent("events_delivered", { kinds }).catch(() => undefined);
-      // 送的过程中又有新事件进来，接着送。
-      if (this.pending.length > 0) this.scheduleFlushFor(this.config!.eventDebounceSeconds * 1000);
-      return;
+      let outcome: SessionRunOutcome | "busy" | "archived";
+      let failure: string | undefined;
+      try {
+        outcome = await this.sendToSteward(steward, text);
+      } catch (error) {
+        const code = (error as { code?: string }).code;
+        outcome = code === "SESSION_BUSY" ? "busy" : code === "SESSION_ARCHIVED" ? "archived" : "failed";
+        failure = error instanceof Error ? error.message : String(error);
+      }
+
+      if (outcome === "completed") {
+        this.deliveryFailures = 0;
+        this.notifiedGiveUp = false;
+        await this.mutate((state) => ({
+          ...state,
+          pendingEvents: (state.pendingEvents ?? []).filter((entry) => !ids.has(entry.id)),
+          droppedEventCount: Math.max(0, (state.droppedEventCount ?? 0) - dropped),
+        })).catch((error: unknown) => console.error("[steward] 出队落盘失败", error));
+        void this.ledger.appendEvent("events_delivered", { kinds }).catch(() => undefined);
+        // 送的过程中又有新事件进来，接着送。
+        if (this.pending.length > 0) next = { delayMs: this.config!.eventDebounceSeconds * 1000 };
+        return;
+      }
+      void this.ledger
+        .appendEvent("events_not_delivered", { kinds, outcome, error: failure })
+        .catch(() => undefined);
+      if (outcome === "busy") {
+        next = { delayMs: BUSY_RETRY_MS };
+        return;
+      }
+      if (outcome === "stopped" || outcome === "archived") {
+        // 你按了停止，或总管线程被归档：事件留着，不自己反复重来；
+        // 有新事件、你再和总管说话（它的一轮结束）或下次启动时再一起送。
+        return;
+      }
+      // 失败或没处理完：退避重试（最长 30 分钟一次）；连续失败几次后提醒你一次。
+      this.deliveryFailures += 1;
+      if (this.deliveryFailures >= GIVE_UP_NOTICE_AFTER && !this.notifiedGiveUp) {
+        this.notifiedGiveUp = true;
+        this.notifier?.(steward, STEWARD_SESSION_TITLE, "总管连续多次处理失败，事件还在排队，请打开看看。");
+      }
+      next = {
+        delayMs: Math.min(MAX_RETRY_DELAY_MS, RETRY_BASE_MS * 2 ** (this.deliveryFailures - 1)),
+      };
+    } finally {
+      this.flushing = false;
+      if (next) this.scheduleFlush(next.delayMs);
     }
-    if (outcome === "busy") {
-      this.scheduleFlush(BUSY_RETRY_MS);
-      return;
+  }
+
+  private async sendToSteward(steward: SessionRef, text: string): Promise<SessionRunOutcome> {
+    // 老的总管线程可能从没定过模型（创建后还没人发过消息），先补上默认模型再唤起。
+    const config = this.host.sessionFromState(steward)?.config;
+    const fallback = this.host.defaultModel?.();
+    if (!config?.provider && fallback && this.host.setSessionModel) {
+      await this.host.setSessionModel(steward, fallback.provider, fallback.modelId);
     }
-    // 失败：事件留着，退避重试（最长 30 分钟一次）；连续失败几次后提醒你一次。
-    this.deliveryFailures += 1;
-    void this.ledger
-      .appendEvent("events_delivery_failed", { kinds, attempt: this.deliveryFailures, error: failure })
-      .catch(() => undefined);
-    if (this.deliveryFailures >= GIVE_UP_NOTICE_AFTER && !this.notifiedGiveUp) {
-      this.notifiedGiveUp = true;
-      this.notifier?.(steward, STEWARD_SESSION_TITLE, "总管连续多次处理失败，事件还在排队，请打开看看。");
-    }
-    this.scheduleFlush(
-      Math.min(MAX_RETRY_DELAY_MS, RETRY_BASE_MS * 2 ** (this.deliveryFailures - 1)),
-    );
+    if (this.host.sendHiddenMessage) return this.host.sendHiddenMessage(steward, text);
+    await this.host.deliverBackgroundInstruction(steward, text);
+    return "completed";
   }
 
   /* ── 状态 ─────────────────────────────────────────────── */
@@ -850,20 +805,106 @@ export class StewardOwner {
 
 interface SweepOutcome {
   readonly dingtalk: (current: StewardState["dingtalk"]) => StewardState["dingtalk"];
-  readonly event?: StewardEvent;
+  readonly events: readonly StewardEvent[];
   readonly log?: { readonly kind: string; readonly data: Record<string, unknown> };
 }
 
-/** 落盘的事件只留总管要看的部分，正文截短，避免账本随消息量膨胀。 */
-function compactSweep(result: DingTalkSweepResult): DingTalkSweepResult {
-  return {
-    ...result,
-    messages: result.messages.slice(-MAX_EVENT_MESSAGES).map((message) => ({
-      ...message,
-      text: message.text.length > MAX_EVENT_TEXT_CHARS ? `${message.text.slice(0, MAX_EVENT_TEXT_CHARS)}…` : message.text,
-    })),
-    otherGroups: result.otherGroups.slice(0, MAX_EVENT_OTHER_GROUPS),
-  };
+/**
+ * 一轮的消息全部交给总管，不丢；量大时拆成几条事件。正文截短后再落盘，
+ * 总管需要全文时按 messageId 去钉钉或 inbox 里查。
+ */
+function splitSweep(result: DingTalkSweepResult): StewardEvent[] {
+  const messages = result.messages.map((message) => ({
+    ...message,
+    text:
+      message.text.length > MAX_EVENT_TEXT_CHARS
+        ? `${message.text.slice(0, MAX_EVENT_TEXT_CHARS)}…`
+        : message.text,
+  }));
+  const chunks: (typeof messages)[] = [];
+  for (let i = 0; i < messages.length; i += MAX_EVENT_MESSAGES) {
+    chunks.push(messages.slice(i, i + MAX_EVENT_MESSAGES));
+  }
+  if (chunks.length === 0) chunks.push([]);
+  return chunks.map((chunk, index) => ({
+    kind: "dingtalk",
+    result: {
+      ...result,
+      messages: chunk,
+      // 群名单和错误只随第一条带一次。
+      otherGroups: index === 0 ? result.otherGroups.slice(0, MAX_EVENT_OTHER_GROUPS) : [],
+      errors: index === 0 ? result.errors : [],
+    },
+  }));
+}
+
+/** 一个会话事件对账本的影响：子任务等待和手动盯梢都在这里，基于传入的最新状态判断。 */
+function applySessionEvent(
+  state: StewardState,
+  event: SessionDriverEvent,
+  stewardTask: boolean,
+  at: string,
+): StewardState {
+  const ref = event.sessionRef;
+  let next = state;
+  const owned =
+    stewardTask || findThreadLinks(state, ref).some(({ link }) => link.relation === "owned");
+  if (owned) next = applyTaskWait(next, event, at);
+  if (event.type !== "runCompleted" && event.type !== "sessionUpdated") return next;
+  const watched = findThreadLinks(next, ref).some(({ link }) => link.relation === "watched");
+  if (!watched) return next;
+  if (event.type === "runCompleted") {
+    if ((event.snapshot.queuedMessages?.length ?? 0) > 0) return next;
+    return updateThreadLinks(next, ref, (link) =>
+      link.relation === "watched" ? { ...link, waitingSince: at, remindedAt: undefined } : link,
+    );
+  }
+  if (event.snapshot.status === "running") {
+    return updateThreadLinks(next, ref, (link) => ({
+      ...link,
+      waitingSince: undefined,
+      remindedAt: undefined,
+    }));
+  }
+  return next;
+}
+
+/**
+ * 子任务正常完成或失败时，编排层会通知总管；被中断、没给出回复、或弹框等人操作时不会，
+ * 这里记下来，停够时间后提醒总管转告你。
+ */
+function applyTaskWait(state: StewardState, event: SessionDriverEvent, at: string): StewardState {
+  const key = `${event.sessionRef.workspaceId}:${event.sessionRef.sessionId}`;
+  const current = state.taskWaits?.[key];
+  const setWait = (reason: StewardTaskWait["reason"]): StewardState => ({
+    ...state,
+    taskWaits: { ...state.taskWaits, [key]: { ...event.sessionRef, reason, waitingSince: at } },
+  });
+  if (event.type === "hostUiRequest") {
+    const kind = event.request.kind;
+    return (kind === "confirm" || kind === "input" || kind === "select") && current?.reason !== "dialog"
+      ? setWait("dialog")
+      : state;
+  }
+  if (event.type === "runCompleted") {
+    if ((event.snapshot.queuedMessages?.length ?? 0) > 0) return state;
+    const outcome = event.snapshot.lastRunOutcome;
+    if (outcome === "stopped" || outcome === "incomplete") return setWait(outcome);
+    return withoutTaskWait(state, key);
+  }
+  if (event.type === "runFailed") return withoutTaskWait(state, key);
+  if (event.type === "sessionUpdated") {
+    const { status, lastRunOutcome } = event.snapshot;
+    if (status === "running") {
+      // 你或总管让它继续跑了。弹框等待期间会话本来就是 running，不能据此清掉。
+      return current && current.reason !== "dialog" ? withoutTaskWait(state, key) : state;
+    }
+    if (status === "idle" && (lastRunOutcome === "stopped" || lastRunOutcome === "incomplete") && !current) {
+      // Stop 掉的回合 driver 只发 sessionUpdated，不发 runCompleted。
+      return setWait(lastRunOutcome);
+    }
+  }
+  return state;
 }
 
 function withoutTaskWait(state: StewardState, key: string): StewardState {
@@ -879,15 +920,18 @@ function appendPending(state: StewardState, events: readonly StewardEvent[]): St
     ...(state.pendingEvents ?? []),
     ...events.map((event) => ({ id: randomUUID(), at, event })),
   ];
+  let droppedEventCount = state.droppedEventCount ?? 0;
   if (pending.length > MAX_PENDING_EVENTS) {
-    const dropped = pending.length - MAX_PENDING_EVENTS + 1;
-    const notice: StewardEvent = {
-      kind: "notice",
-      text: `## 积压\n- 总管长时间没能处理事件，最早的 ${dropped} 条已丢弃，请结合钉钉原文（inbox/dingtalk）核对。`,
-    };
-    pending = [{ id: randomUUID(), at: pending[0]!.at, event: notice }, ...pending.slice(dropped)];
+    // 累计丢弃条数单独记账，下次送达时一并告诉总管，不靠队列里的提示条（它自己也会被挤掉）。
+    const dropped = pending.length - MAX_PENDING_EVENTS;
+    droppedEventCount += dropped;
+    pending = pending.slice(dropped);
   }
-  return { ...state, pendingEvents: pending };
+  return {
+    ...state,
+    pendingEvents: pending,
+    ...(droppedEventCount > 0 ? { droppedEventCount } : {}),
+  };
 }
 
 function realPath(value: string): string {

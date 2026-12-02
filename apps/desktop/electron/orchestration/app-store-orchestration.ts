@@ -139,7 +139,12 @@ interface OrchestrationOwnerHost {
   deliverBackgroundInstruction(
     sessionRef: SessionRef,
     text: string,
-    options: { readonly rollbackOnError: true; readonly deliverAs?: "steer" | "followUp" },
+    options: {
+      readonly rollbackOnError: true;
+      readonly deliverAs?: "steer" | "followUp";
+      /** Marks the app's own child-finished notice, so a receiver can route it differently. */
+      readonly source?: "child-finished";
+    },
   ): Promise<string | undefined>;
 }
 
@@ -1123,6 +1128,7 @@ function notifyParentsOfFinishedChildRun(
     const parentRef = { workspaceId: child.parentWorkspaceId, sessionId: child.parentSessionId };
     void store
       .deliverBackgroundInstruction(parentRef, formatChildFinishedNotice(child, failed), {
+        source: "child-finished",
         rollbackOnError: true,
       })
       .catch((error: unknown) => {

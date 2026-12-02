@@ -105,7 +105,7 @@ export class PiSdkDriver implements SessionDriver {
   sendHiddenMessage(
     sessionRef: SessionRef,
     message: { readonly customType: string; readonly text: string },
-  ): Promise<void> {
+  ): Promise<SessionRunOutcome> {
     return this.supervisor.sendHiddenMessage(sessionRef, message);
   }
 

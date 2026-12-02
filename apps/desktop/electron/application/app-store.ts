@@ -552,7 +552,7 @@ export class DesktopAppStore {
       deliverBackgroundInstruction: async (sessionRef, text, options) => {
         // 只有发给总管的子线程完成通知改走隐藏事件通道（模型照常收到，界面只留总管的汇报）；
         // 其他线程发给总管的消息保持原来的投递方式和返回语义。
-        if (this.steward.isStewardSession(sessionRef) && text.startsWith("[Child thread ")) {
+        if (options.source === "child-finished" && this.steward.isStewardSession(sessionRef)) {
           await this.steward.deliverInternalNotice(text);
           return undefined;
         }

@@ -60,7 +60,6 @@ async function setup(run?: DwsRunner) {
     dataDir: dir,
     now: () => now,
     dwsRunner: run,
-    runEndGraceMs: 10,
   });
   await owner.start();
   await owner.openSteward();
@@ -102,7 +101,7 @@ test("a sweep capped by the conversation limit is not reported complete", async 
   expect(result.complete).toBe(false);
 });
 
-test("a paged-out conversation is not reported complete", async () => {
+test("a paged-out conversation is read up to the cap and flagged to the steward", async () => {
   const result = await sweepDingTalk({
     start: new Date("2026-12-02T10:00:00Z"),
     end: new Date("2026-12-02T12:00:00Z"),
@@ -116,7 +115,9 @@ test("a paged-out conversation is not reported complete", async () => {
       return { items: [] };
     },
   });
-  expect(result.complete).toBe(false);
+  // 单个刷屏会话只读最新的部分并明确提示，不让整轮巡检卡在原地。
+  expect(result.complete).toBe(true);
+  expect(result.errors.join("")).toContain("只读了最新的部分");
 });
 
 test("a failed write never leaks into a later successful one", async () => {
@@ -216,4 +217,141 @@ test("archived tasks and answered dialogs are cleaned up instead of reminded", a
 test("the user's own message that looks like an event header stays visible", () => {
   const input: any = [{ kind: "message", role: "user", text: "[总管事件] 这是我自己说的", id: "x" }];
   expect(stewardVisibleTimeline(input)).toEqual(input);
+});
+
+/* ── 第三轮（复审）问题 ─────────────────────────────────── */
+
+test("a stopped event turn keeps its events and does not dequeue on silence", async () => {
+  const t = await setup();
+  t.raw.host.sendHiddenMessage = async () => "stopped";
+  await t.raw.enqueue({ kind: "notice", text: "keep me" });
+  await t.raw.flush();
+  expect(t.owner.pending).toHaveLength(1);
+  t.owner.stop();
+});
+
+test("two flushes never run a delivery at the same time", async () => {
+  const t = await setup();
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  t.raw.host.sendHiddenMessage = async () => {
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    await gate;
+    inFlight -= 1;
+    return "completed";
+  };
+  await t.raw.enqueue({ kind: "notice", text: "x" });
+  const first = t.raw.flush();
+  const second = t.raw.flush();
+  release();
+  await Promise.all([first, second]);
+  expect(maxInFlight).toBe(1);
+  expect(t.owner.pending).toEqual([]);
+  t.owner.stop();
+});
+
+test("more than 300 messages in one sweep are all handed over, split into several events", async () => {
+  const at = new Date("2026-12-02T11:55:00Z").toISOString();
+  const t = await setup(async (argv) => {
+    if (argv[0] === "contact") return { result: [] };
+    if (argv[1] === "+recent-conversations") {
+      return {
+        data: { conversations: [0, 1, 2, 3].map((i) => ({ conversationId: `c${i}`, type: "direct", name: `n${i}` })) },
+      };
+    }
+    if (argv[1] === "+chat-messages") {
+      const id = argv.find((arg) => arg.startsWith("--open-conversation-id="))!.split("=")[1];
+      const count = id === "c3" ? 1 : 100;
+      return {
+        complete: true,
+        messages: Array.from({ length: count }, (_, i) => ({
+          messageId: `${id}-${i}`,
+          sender: "s",
+          senderId: "u",
+          text: "t",
+          createTime: at,
+        })),
+      };
+    }
+    return { items: [] };
+  });
+  try {
+    await t.owner.tick();
+    const delivered = t.owner.pending
+      .filter((entry: any) => entry.event.kind === "dingtalk")
+      .flatMap((entry: any) => entry.event.result.messages);
+    expect(delivered).toHaveLength(301);
+    expect(t.owner.pending.filter((entry: any) => entry.event.kind === "dingtalk").length).toBe(2);
+  } finally {
+    t.owner.stop();
+  }
+});
+
+test("a wake created while the sweep is running still produces an event", async () => {
+  let releaseSweep!: () => void;
+  const sweepGate = new Promise<void>((resolve) => (releaseSweep = resolve));
+  let entered = false;
+  const t = await setup(async (argv) => {
+    if (argv[1] === "+recent-conversations") {
+      entered = true;
+      await sweepGate;
+      return { data: { conversations: [] } };
+    }
+    return { items: [], result: [] };
+  });
+  try {
+    const ticking = t.owner.tick();
+    while (!entered) await new Promise((resolve) => setImmediate(resolve));
+    await t.owner.upsertItemToolResult({ title: "到期事项", nextWakeAt: "2026-12-02T11:00:00Z" });
+    releaseSweep();
+    await ticking;
+    expect(t.owner.pending.some((entry: any) => entry.event.kind === "wake")).toBe(true);
+    expect(t.owner.snapshotState().items[0]!.nextWakeAt).toBeUndefined();
+  } finally {
+    t.owner.stop();
+  }
+});
+
+test("dialog then completion in quick succession leaves no stale task wait", async () => {
+  const t = await setup();
+  try {
+    t.fire({ type: "hostUiRequest", sessionRef: child, request: { kind: "confirm" } });
+    t.fire({ type: "runCompleted", sessionRef: child, snapshot: { queuedMessages: [], lastRunOutcome: "completed" } });
+    await t.owner.whenSettled();
+    expect(t.owner.snapshotState().taskWaits ?? {}).toEqual({});
+  } finally {
+    t.owner.stop();
+  }
+});
+
+test("watching an idle session starts the waiting clock, even if its completion raced the save", async () => {
+  const t = await setup();
+  try {
+    const watching = t.owner.upsertItemToolResult({ title: "盯", watchThreadIds: ["child"] });
+    t.fire({ type: "runCompleted", sessionRef: child, snapshot: { queuedMessages: [] } });
+    await watching;
+    await t.owner.whenSettled();
+    expect(t.owner.snapshotState().items[0]!.threads[0]!.waitingSince).toBeTruthy();
+  } finally {
+    t.owner.stop();
+  }
+});
+
+test("dropped events are counted across overflows and reported once delivered", async () => {
+  const t = await setup();
+  const sent: string[] = [];
+  t.raw.host.sendHiddenMessage = async (_: unknown, text: string) => {
+    sent.push(text);
+    return "completed";
+  };
+  for (let i = 0; i < 203; i++) await t.raw.enqueue({ kind: "notice", text: `n${i}` });
+  expect(t.owner.pending).toHaveLength(200);
+  expect(t.owner.snapshotState().droppedEventCount).toBe(3);
+  await t.raw.flush();
+  expect(sent[0]).toContain("累计有 3 条");
+  expect(t.owner.snapshotState().droppedEventCount ?? 0).toBe(0);
+  t.owner.stop();
 });
