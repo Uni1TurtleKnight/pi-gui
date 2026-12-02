@@ -15,6 +15,8 @@ import {
 } from "../../electron/steward/steward-ledger";
 import { StewardOwner, type StewardOwnerHost } from "../../electron/steward/steward-owner";
 import { formatStewardEvents } from "../../electron/steward/steward-prompt";
+import { stewardVisibleTimeline } from "../../src/features/steward/steward-timeline";
+import type { TimelineTranscriptItem } from "../../contracts/timeline-types";
 
 const at = (iso: string) => new Date(iso);
 
@@ -224,7 +226,10 @@ test.describe("steward owner", () => {
     const { run } = fakeDws();
     const owner = new StewardOwner(host, { dataDir, dwsRunner: run, now });
     await owner.start();
-    owner.stop();
+    // 只保留事件订阅，定时器由测试手动 tick。
+    const raw = owner as unknown as { firstTickTimer?: NodeJS.Timeout; tickTimer?: NodeJS.Timeout };
+    clearTimeout(raw.firstTickTimer);
+    clearInterval(raw.tickTimer);
     await owner.openSteward();
     return { owner, delivered, emit: (event: SessionDriverEvent) => listener?.(event), dataDir, workspacePath };
   }
@@ -266,6 +271,19 @@ test.describe("steward owner", () => {
     expect(delivered.length).toBe(1);
   });
 
+  test("events go through the hidden channel when registered; child notices are logged", async () => {
+    const { owner, delivered, dataDir } = await setup(() => new Date(2026, 11, 2, 23, 0));
+    const hidden: string[] = [];
+    owner.registerHiddenSender(stewardRef.sessionId, (text) => hidden.push(text));
+    owner.deliverInternalNotice('[Child thread completed] "查对账" (child-1)\nRead its result with read_thread("child-1").');
+    await expect.poll(() => hidden.length).toBe(1);
+    expect(delivered).toEqual([]);
+    expect(hidden[0]).toContain("[Child thread completed]");
+    expect(owner.snapshotState().pendingEvents ?? []).toEqual([]);
+    const log = await readFile(path.join(dataDir, "events.jsonl"), "utf8");
+    expect(log).toContain('"kind":"child_finished"');
+  });
+
   test("rejects linking unknown threads", async () => {
     const { owner } = await setup(() => new Date(2026, 11, 2, 23, 0));
     const result = await owner.upsertItemToolResult({ title: "x", watchThreadIds: ["nope"] });
@@ -284,3 +302,22 @@ function session(id: string, title: string): SessionRecord {
     hasUnseenUpdate: false,
   };
 }
+
+test.describe("steward timeline", () => {
+  const message = (role: "user" | "assistant", text: string, id = text): TimelineTranscriptItem =>
+    ({ kind: "message", role, text, id, createdAt: "2026-12-02T00:00:00Z" }) as TimelineTranscriptItem;
+  test("shows only the user's words and the steward's reports", () => {
+    const items = [
+      message("user", "今天还有什么没收尾？"),
+      { kind: "tool", id: "t1", callId: "c1", toolName: "steward_items", status: "success", label: "x", createdAt: "" } as TimelineTranscriptItem,
+      message("assistant", "还有 2 项没收尾"),
+      message("user", "[总管事件 · 1 条 · 12-2 10:00]\n..."),
+      message("assistant", "[静默]"),
+      message("assistant", "[静", "streaming"),
+    ];
+    expect(stewardVisibleTimeline(items).map((item) => (item as { text: string }).text)).toEqual([
+      "今天还有什么没收尾？",
+      "还有 2 项没收尾",
+    ]);
+  });
+});

@@ -37,6 +37,8 @@ export interface DingTalkSweepResult {
   readonly messages: readonly DingTalkMessage[];
   readonly otherGroups: readonly DingTalkConversationSummary[];
   readonly errors: readonly string[];
+  /** 有会话正文或 @我 读失败时为 false，调用方不能把游标推过这段窗口。 */
+  readonly complete: boolean;
 }
 
 const MAX_TARGET_CONVERSATIONS = 20;
@@ -86,8 +88,11 @@ export async function sweepDingTalk(input: {
   readonly selfUserId?: string;
   /** conversationId → 名称：挂到未关闭事项上的群，要读正文。 */
   readonly linkedConversations: ReadonlyMap<string, string>;
+  /** 之前已交给总管的消息 id，重读同一窗口时跳过。 */
+  readonly seenMessageIds?: ReadonlySet<string>;
 }): Promise<DingTalkSweepResult> {
   const errors: string[] = [];
+  let complete = true;
   const start = toSecondIso(input.start);
   const end = toSecondIso(input.end);
   const selfUserId = input.selfUserId ?? (await readSelfUserId(input.run).catch((error) => {
@@ -124,7 +129,7 @@ export async function sweepDingTalk(input: {
   }
 
   const messages: DingTalkMessage[] = [];
-  const seen = new Set<string>();
+  const seen = new Set<string>(input.seenMessageIds ?? []);
   for (const target of targets.slice(0, MAX_TARGET_CONVERSATIONS)) {
     try {
       const result = asRecord(
@@ -146,6 +151,7 @@ export async function sweepDingTalk(input: {
         }
       }
     } catch (error) {
+      complete = false;
       errors.push(`${target.name}：${error instanceof Error ? error.message : String(error)}`);
     }
   }
@@ -174,6 +180,7 @@ export async function sweepDingTalk(input: {
       messages.push(message);
     }
   } catch (error) {
+    complete = false;
     errors.push(`@我：${error instanceof Error ? error.message : String(error)}`);
   }
 
@@ -185,6 +192,7 @@ export async function sweepDingTalk(input: {
     messages,
     otherGroups,
     errors,
+    complete,
   };
 }
 

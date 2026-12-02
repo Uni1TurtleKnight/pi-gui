@@ -505,6 +505,8 @@ export interface DesktopAppState {
   readonly lastInteractedAtBySession: Readonly<Record<string, string>>;
   readonly pinnedAtBySession: Readonly<Record<string, string>>;
   readonly pinnedSessionOrder: readonly string[];
+  /** 总管线程的 `workspaceId:sessionId`；界面在这个线程里只显示总管的汇报。 */
+  readonly stewardSessionKey?: string;
   readonly workspaceOrder: readonly string[];
   readonly modelSettingsScopeMode: ModelSettingsScopeMode;
   readonly globalModelSettings: ModelSettingsSnapshot;

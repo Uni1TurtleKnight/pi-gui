@@ -549,8 +549,14 @@ export class DesktopAppStore {
           attachments,
           submitOptions,
         ),
-      deliverBackgroundInstruction: (sessionRef, text, options) =>
-        this.conversationOwner.deliverBackgroundInstruction(sessionRef, text, options),
+      deliverBackgroundInstruction: async (sessionRef, text, options) => {
+        // 发给总管的子线程通知走总管的隐藏事件通道：模型照常收到，界面只留总管的汇报。
+        if (this.steward.isStewardSession(sessionRef)) {
+          this.steward.deliverInternalNotice(text);
+          return undefined;
+        }
+        return this.conversationOwner.deliverBackgroundInstruction(sessionRef, text, options);
+      },
     });
 
     this.scheduledTaskOwner = createScheduledTaskOwner({
@@ -605,6 +611,10 @@ export class DesktopAppStore {
           this.updateSessionConfig(snapshot.ref, snapshot.config);
         },
         ensureSessionSubscription: (sessionRef) => this.ensureSessionSubscription(sessionRef),
+        ensureSessionReady: (sessionRef) => this.ensureSessionReady(sessionRef),
+        onStewardSessionChanged: () => {
+          this.emit();
+        },
         refreshState: (refreshOptions) => this.refreshState(refreshOptions),
         setSessionPinned: (sessionRef, pinned) => this.setSessionPinned(sessionRef, pinned),
         selectSession: (sessionRef) => this.selectSession(sessionRef),
@@ -4330,7 +4340,11 @@ export class DesktopAppStore {
     // happens to climb back past the renderer's high-water mark. Stamp the
     // revision at the publish point instead of trusting the mutation sites.
     this.publishRevision = Math.max(this.publishRevision, this.state.revision) + 1;
-    this.state = { ...this.state, revision: this.publishRevision };
+    this.state = {
+      ...this.state,
+      revision: this.publishRevision,
+      stewardSessionKey: this.steward?.stewardSessionKey(),
+    };
     // Same reasoning as projectStateForView: listeners only read the snapshot or
     // send it over IPC, so it does not need a defensive deep copy.
     const snapshot = this.state;

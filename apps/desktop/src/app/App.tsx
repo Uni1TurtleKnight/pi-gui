@@ -85,6 +85,7 @@ import {
   useDismissibleExtensionDock,
 } from "../features/extensions/extension-session-ui";
 import { PinnedCards, usePinnedCards } from "../features/extensions/pinned-cards";
+import { stewardVisibleTimeline } from "../features/steward/steward-timeline";
 import { TreeModal } from "../features/conversation/tree-modal";
 import { ForkModal } from "../features/conversation/fork-modal";
 import { getEffectiveModelRuntime } from "../features/settings/model-settings";
@@ -263,6 +264,12 @@ export default function App() {
       : null;
   const activeTranscript = selectedTranscriptForSession?.transcript ?? [];
   const pins = usePinnedCards(selectedSessionKey, activeTranscript);
+  const isStewardThread =
+    Boolean(snapshot?.stewardSessionKey) && snapshot?.stewardSessionKey === selectedSessionKey;
+  const visibleTimeline = useMemo(
+    () => (isStewardThread ? stewardVisibleTimeline(pins.timeline) : pins.timeline),
+    [isStewardThread, pins.timeline],
+  );
   const scheduledOrigins = useMemo(() => {
     if (!snapshot || !selectedWorkspace || !selectedSession) {
       return new Map();
@@ -271,9 +278,9 @@ export default function App() {
       snapshot.scheduledTasks,
       selectedWorkspace.id,
       selectedSession.id,
-      pins.timeline,
+      visibleTimeline,
     );
-  }, [pins.timeline, selectedSession, selectedWorkspace, snapshot]);
+  }, [visibleTimeline, selectedSession, selectedWorkspace, snapshot]);
   const scheduledBinding = selectedSession
     ? nonCompletedBindingForSession(snapshot?.scheduledTasks ?? [], selectedSession.id)
     : undefined;
@@ -290,12 +297,12 @@ export default function App() {
   });
   const timelineRows = useMemo(
     () =>
-      buildDisplayTimelineItems(pins.timeline, {
+      buildDisplayTimelineItems(visibleTimeline, {
         lastTurnRunning: selectedSessionRunning,
         runningSince: selectedSessionRunning ? selectedSession?.runningSince : undefined,
         turnChanges: turnChanges.turns,
       }),
-    [pins.timeline, selectedSessionRunning, selectedSession?.runningSince, turnChanges.turns],
+    [visibleTimeline, selectedSessionRunning, selectedSession?.runningSince, turnChanges.turns],
   );
   const viewport = useTimelineViewport({
     sessionKey: selectedSessionKey,
@@ -1175,7 +1182,7 @@ export default function App() {
 
                   <ConversationTimeline
                     key={selectedSessionKey}
-                    transcript={pins.timeline}
+                    transcript={visibleTimeline}
                     running={selectedSessionRunning}
                     isTranscriptLoading={isTranscriptLoading}
                     transcriptFailed={transcriptFailed}

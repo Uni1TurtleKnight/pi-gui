@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
@@ -40,6 +41,7 @@ import {
   updateThreadLinks,
   upsertItem,
   type StewardItem,
+  type StewardPendingEvent,
   type StewardState,
   type StewardThreadLink,
 } from "./steward-ledger";
@@ -54,6 +56,10 @@ const MAX_EVENT_HOLD_MS = 10 * 60_000;
 const FIRST_SWEEP_LOOKBACK_MS = 2 * 3600_000;
 const MAX_DELIVERY_RETRIES = 3;
 const RETRY_BASE_MS = 60_000;
+const MAX_SEEN_MESSAGE_IDS = 2000;
+
+/** 送给总管的内部消息：模型能读到，界面不显示。 */
+export type StewardHiddenSender = (text: string) => void;
 
 export interface StewardOwnerHost {
   readonly driver: Pick<PiSdkDriver, "createSession">;
@@ -65,14 +71,19 @@ export interface StewardOwnerHost {
   buildCreateSessionOptions(workspaceId: string): Promise<CreateSessionOptions | undefined>;
   seedSession(snapshot: SessionSnapshot): void;
   ensureSessionSubscription(sessionRef: SessionRef): Promise<void>;
+  /** 载入会话（会跑扩展的 session_start，从而登记隐藏消息通道）。 */
+  ensureSessionReady?(sessionRef: SessionRef): Promise<unknown>;
   refreshState(options?: RefreshStateOptions): Promise<DesktopAppState>;
   setSessionPinned(sessionRef: SessionRef, pinned: boolean): Promise<DesktopAppState>;
   selectSession(sessionRef: SessionRef): Promise<DesktopAppState>;
+  /** 隐藏通道不可用时的退路：作为一条普通消息送进去。 */
   deliverBackgroundInstruction(sessionRef: SessionRef, text: string): Promise<string | undefined>;
   cancelCurrentRun(sessionRef: SessionRef): Promise<DesktopAppState>;
   subscribeToSessionEvents(listener: (event: SessionDriverEvent) => void): () => void;
   /** 按 list_threads 给出的 thread id、session id 或子线程 id 找到会话。 */
   resolveThreadRef(threadId: string): SessionRef | undefined;
+  /** 总管线程变化时通知界面（界面据此只显示总管的汇报）。 */
+  onStewardSessionChanged?(): void;
 }
 
 export interface StewardOwnerOptions {
@@ -85,20 +96,25 @@ export interface StewardOwnerOptions {
 export class StewardOwner {
   private config: StewardConfig | undefined;
   private state: StewardState = EMPTY_STEWARD_STATE;
+  private disabledReason: string | undefined;
   private readonly ledger: StewardLedgerFile;
   private loaded: Promise<void> | undefined;
   private tickTimer: NodeJS.Timeout | undefined;
   private firstTickTimer: NodeJS.Timeout | undefined;
   private flushTimer: NodeJS.Timeout | undefined;
   private stopEvents: (() => void) | undefined;
-  private pending: { event: StewardEvent; at: number }[] = [];
+  private stopped = false;
   private sweeping = false;
+  private flushing = false;
+  private ticking = false;
   private deliveryFailures = 0;
   private runRetries = 0;
   private lastDeliveredAt = 0;
-  private lastRetryAt = 0;
-  private ticking = false;
+  private readonly failedRunIds = new Set<string>();
+  private lastFailureAt = 0;
   private saveTail: Promise<void> = Promise.resolve();
+  private readonly hiddenSenders = new Map<string, StewardHiddenSender>();
+  private notifier: ((sessionRef: SessionRef, title: string, body: string) => void) | undefined;
   private readonly now: () => Date;
 
   constructor(
@@ -113,14 +129,20 @@ export class StewardOwner {
 
   async start(): Promise<void> {
     await this.load();
-    if (!this.config?.enabled) return;
+    if (!this.config?.enabled || this.disabledReason) return;
+    this.stopped = false;
     this.stopEvents = this.host.subscribeToSessionEvents((event) => this.handleSessionEvent(event));
     this.firstTickTimer = setTimeout(() => void this.tick(), FIRST_TICK_DELAY_MS);
     this.tickTimer = setInterval(() => void this.tick(), TICK_MS);
+    // 上次退出前没送出去的事件，启动后接着送。
+    if (this.pending.length > 0) this.scheduleFlush(FIRST_TICK_DELAY_MS);
+    this.host.onStewardSessionChanged?.();
   }
 
   stop(): void {
+    this.stopped = true;
     this.stopEvents?.();
+    this.stopEvents = undefined;
     for (const timer of [this.tickTimer, this.firstTickTimer, this.flushTimer]) {
       if (timer) clearTimeout(timer);
     }
@@ -133,9 +155,9 @@ export class StewardOwner {
       try {
         this.state = await this.ledger.load();
       } catch (error) {
-        // 账本损坏时不覆盖它，总管整体停用，等人工修复。
+        // 账本损坏时不覆盖它，总管整体停用（定时、菜单、工具都拒绝），等人工修复。
+        this.disabledReason = error instanceof Error ? error.message : String(error);
         console.error("[steward] 账本无法读取，总管停用", error);
-        this.config = { ...this.config, enabled: false };
       }
     })();
     return this.loaded;
@@ -144,16 +166,24 @@ export class StewardOwner {
   /* ── 总管线程 ─────────────────────────────────────────── */
 
   isStewardSession(ref: SessionRef | undefined): boolean {
+    if (this.disabledReason) return false;
     const steward = this.state.stewardSession;
     return Boolean(
       ref && steward && steward.workspaceId === ref.workspaceId && steward.sessionId === ref.sessionId,
     );
   }
 
+  /** 给界面用：当前总管线程的 `workspaceId:sessionId`。 */
+  stewardSessionKey(): string | undefined {
+    const ref = this.disabledReason ? undefined : this.state.stewardSession;
+    return ref ? `${ref.workspaceId}:${ref.sessionId}` : undefined;
+  }
+
   /** 打开总管线程；没有就在总管目录里新建并置顶。 */
   async openSteward(): Promise<DesktopAppState> {
     await this.host.initialize();
     await this.load();
+    if (this.disabledReason) throw new Error(`总管已停用：${this.disabledReason}`);
     const config = this.config!;
     const existing = this.liveStewardSession();
     if (existing) return this.host.selectSession(existing);
@@ -177,12 +207,14 @@ export class StewardOwner {
     await this.host.ensureSessionSubscription(session.ref);
     await this.mutate((state) => ({ ...state, stewardSession: session.ref }));
     await this.ledger.appendEvent("steward_session_created", { sessionRef: session.ref });
+    this.host.onStewardSessionChanged?.();
     await this.host.refreshState({ clearLastError: true, persistState: false, emitState: false });
     await this.host.setSessionPinned(session.ref, true);
     return this.host.selectSession(session.ref);
   }
 
   private liveStewardSession(): SessionRef | undefined {
+    if (this.disabledReason) return undefined;
     const ref = this.state.stewardSession;
     if (!ref) return undefined;
     const session = this.host.sessionFromState(ref);
@@ -193,6 +225,48 @@ export class StewardOwner {
     // 工作区登记的是真实路径（如 /private/var/...），两边都解析软链再比。
     const target = realPath(workspacePath);
     return this.host.workspaces().find((workspace) => realPath(workspace.path) === target);
+  }
+
+  /** 系统通知出口，由 main 接到 NotificationManager；只在总管多次失败放弃时用。 */
+  setNotifier(notifier: (sessionRef: SessionRef, title: string, body: string) => void): void {
+    this.notifier = notifier;
+  }
+
+  /* ── 隐藏消息通道 ─────────────────────────────────────── */
+
+  /** 扩展在每个会话启动时登记；只有总管线程的会被用到。 */
+  registerHiddenSender(sessionId: string, send: StewardHiddenSender): void {
+    this.hiddenSenders.set(sessionId, send);
+  }
+
+  unregisterHiddenSender(sessionId: string, send: StewardHiddenSender): void {
+    if (this.hiddenSenders.get(sessionId) === send) this.hiddenSenders.delete(sessionId);
+  }
+
+  /**
+   * 别处（例如子线程完成通知）要送给总管的内部消息：进同一个事件队列，
+   * 和其他事件合并、落盘，界面上不显示。
+   */
+  deliverInternalNotice(text: string): void {
+    const firstLine = text.split("\n", 1)[0] ?? "";
+    if (firstLine.startsWith("[Child thread")) {
+      void this.ledger.appendEvent("child_finished", { notice: firstLine }).catch(() => undefined);
+    }
+    this.enqueue({ kind: "notice", text }, true);
+  }
+
+  private async sendToSteward(steward: SessionRef, text: string): Promise<void> {
+    let send = this.hiddenSenders.get(steward.sessionId);
+    if (!send && this.host.ensureSessionReady) {
+      await this.host.ensureSessionReady(steward);
+      send = this.hiddenSenders.get(steward.sessionId);
+    }
+    if (send) {
+      send(text);
+      return;
+    }
+    // 拿不到隐藏通道（会话还没载入扩展）时退回普通消息，至少不丢事件。
+    await this.host.deliverBackgroundInstruction(steward, text);
   }
 
   /* ── 工具 ─────────────────────────────────────────────── */
@@ -213,11 +287,13 @@ export class StewardOwner {
   async upsertItemToolResult(input: StewardItemToolInput): Promise<AgentToolResult<unknown>> {
     await this.load();
     try {
+      if (this.disabledReason) throw new Error(`总管已停用：${this.disabledReason}`);
       const threads = [
         ...this.resolveLinks(input.ownThreadIds ?? [], "owned"),
         ...this.resolveLinks(input.watchThreadIds ?? [], "watched"),
       ];
       let result: ReturnType<typeof upsertItem> | undefined;
+      // 落盘成功才算记下了，失败会抛出并回滚内存。
       await this.mutate((state) => {
         result = upsertItem(
           state,
@@ -248,7 +324,12 @@ export class StewardOwner {
       };
     } catch (error) {
       return {
-        content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }],
+        content: [
+          {
+            type: "text",
+            text: `没有记下：${error instanceof Error ? error.message : String(error)}`,
+          },
+        ],
         details: { error: true },
       };
     }
@@ -291,7 +372,7 @@ export class StewardOwner {
     return this.host.sessionFromState(ref)?.title ?? ref.sessionId;
   }
 
-  /* ── 会话事件：盯着的会话是否在等你 ─────────────────────── */
+  /* ── 会话事件 ─────────────────────────────────────────── */
 
   private handleSessionEvent(event: SessionDriverEvent): void {
     if (this.isStewardSession(event.sessionRef)) {
@@ -306,13 +387,13 @@ export class StewardOwner {
     const at = this.now().toISOString();
     if (event.type === "runCompleted") {
       if ((event.snapshot.queuedMessages?.length ?? 0) > 0) return;
-      void this.mutate((state) =>
+      this.mutateInBackground((state) =>
         updateThreadLinks(state, event.sessionRef, (link) =>
           link.relation === "watched" ? { ...link, waitingSince: at, remindedAt: undefined } : link,
         ),
       );
     } else if (event.snapshot.status === "running") {
-      void this.mutate((state) =>
+      this.mutateInBackground((state) =>
         updateThreadLinks(state, event.sessionRef, (link) => ({
           ...link,
           waitingSince: undefined,
@@ -323,32 +404,40 @@ export class StewardOwner {
   }
 
   /**
-   * 总管处理事件的那一轮如果因模型请求失败而结束，事件文本还留在对话里但没人处理；
+   * 总管处理事件的那一轮如果因模型请求失败而结束，事件还在它的上下文里但没人处理；
    * 过一会儿补一条提醒让它重做，次数有限，避免网络长时间不通时刷屏。
    */
   private handleStewardRunEnd(event: SessionDriverEvent): void {
     if (event.type !== "runCompleted" && event.type !== "runFailed") return;
-    const failed =
-      event.type === "runFailed" || event.snapshot.lastRunOutcome === "failed";
+    const failed = event.type === "runFailed" || event.snapshot.lastRunOutcome === "failed";
     if (!failed) {
       this.runRetries = 0;
       // 总管空下来时把攒着的事件送进去。
       if (this.pending.length > 0) this.scheduleFlush(1_000);
       return;
     }
-    const recentDelivery = Date.now() - this.lastDeliveredAt < MAX_EVENT_HOLD_MS;
-    // 同一次失败可能同时报 runFailed 和 runCompleted(failed)，只算一次。
-    const justRetried = Date.now() - this.lastRetryAt < 5_000;
-    if (!recentDelivery || justRetried || this.runRetries >= MAX_DELIVERY_RETRIES) return;
-    this.lastRetryAt = Date.now();
+    // 同一次失败会同时报 runFailed 和 runCompleted(failed)，按 runId 只算一次；没有 runId 时退回时间窗。
+    if (event.runId) {
+      if (this.failedRunIds.has(event.runId)) return;
+      this.failedRunIds.add(event.runId);
+      if (this.failedRunIds.size > 100) this.failedRunIds.clear();
+    } else if (Date.now() - this.lastFailureAt < 5_000) {
+      return;
+    }
+    this.lastFailureAt = Date.now();
+    if (Date.now() - this.lastDeliveredAt >= MAX_EVENT_HOLD_MS) return;
+    if (this.runRetries >= MAX_DELIVERY_RETRIES) {
+      if (this.runRetries === MAX_DELIVERY_RETRIES) {
+        this.runRetries += 1;
+        this.notifier?.(event.sessionRef, STEWARD_SESSION_TITLE, "总管连续多次处理失败，请打开看看。");
+      }
+      return;
+    }
     this.runRetries += 1;
-    void this.ledger.appendEvent("steward_run_failed", { attempt: this.runRetries });
-    this.pending.push({
-      event: {
-        kind: "notice",
-        text: "## 重试\n- 上一轮处理 [总管事件] 时模型请求失败，请重新处理上面那条未处理的事件。",
-      },
-      at: Date.now(),
+    void this.ledger.appendEvent("steward_run_failed", { attempt: this.runRetries }).catch(() => undefined);
+    this.pushPending({
+      kind: "notice",
+      text: "## 重试\n- 上一轮处理 [总管事件] 时模型请求失败，请重新处理上面那条未处理的事件。",
     });
     this.scheduleFlush(RETRY_BASE_MS * 2 ** (this.runRetries - 1));
   }
@@ -356,42 +445,50 @@ export class StewardOwner {
   /* ── 定时检查 ─────────────────────────────────────────── */
 
   async tick(): Promise<void> {
-    if (this.ticking || !this.config?.enabled || !this.liveStewardSession()) return;
+    if (this.stopped || this.ticking || !this.config?.enabled || !this.liveStewardSession()) return;
     this.ticking = true;
     try {
       const now = this.now();
       const events: StewardEvent[] = [];
 
       let due: readonly StewardItem[] = [];
-      await this.mutate((state) => {
-        const taken = takeDueWakes(state, now);
-        due = taken.due;
-        return taken.state;
-      });
-      for (const item of due) events.push({ kind: "wake", item });
+      const wakes = takeDueWakes(this.state, now);
+      due = wakes.due;
 
-      events.push(...(await this.collectWaitingReminders(now)));
+      const waiting = this.collectWaitingReminders(now, wakes.state);
+      events.push(...due.map((item): StewardEvent => ({ kind: "wake", item })), ...waiting.events);
 
       const digests = dueDigestSlots(this.config, this.state.digests, now);
       const wantsDigest = digests.due.length > 0;
       const sweep = await this.maybeSweep(now, wantsDigest);
       if (sweep) events.push(sweep);
-
-      if (wantsDigest || digests.skipped.length > 0) {
-        const today = localDateKey(now);
-        await this.mutate((state) => ({
-          ...state,
-          digests: {
-            ...state.digests,
-            ...Object.fromEntries([...digests.due, ...digests.skipped].map((slot) => [slot, today])),
-          },
-        }));
-      }
       if (wantsDigest) {
         events.push({ kind: "digest", slot: digests.due.join("、"), skipped: digests.skipped });
       }
 
-      for (const event of events) this.enqueue(event, event.kind === "digest");
+      // 消费状态（清掉唤醒、记下提醒和摘要时段）和待投事件同一次落盘，中途退出也不会丢提醒。
+      const today = localDateKey(now);
+      const remindedAt = now.toISOString();
+      await this.mutate((state) => {
+        let next = takeDueWakes(state, now).state;
+        next = waiting.reminded.reduce(
+          (acc, ref) => updateThreadLinks(acc, ref, (link) => ({ ...link, remindedAt })),
+          next,
+        );
+        if (wantsDigest || digests.skipped.length > 0) {
+          next = {
+            ...next,
+            digests: {
+              ...next.digests,
+              ...Object.fromEntries([...digests.due, ...digests.skipped].map((slot) => [slot, today])),
+            },
+          };
+        }
+        return appendPending(next, events);
+      });
+      if (events.length > 0) {
+        this.scheduleFlushFor(wantsDigest ? 1_000 : this.config.eventDebounceSeconds * 1000);
+      }
     } catch (error) {
       console.error("[steward] tick failed", error);
     } finally {
@@ -399,11 +496,14 @@ export class StewardOwner {
     }
   }
 
-  private async collectWaitingReminders(now: Date): Promise<StewardEvent[]> {
+  private collectWaitingReminders(
+    now: Date,
+    state: StewardState,
+  ): { readonly events: StewardEvent[]; readonly reminded: SessionRef[] } {
     const threshold = this.config!.waitingReminderMinutes * 60_000;
     const events: StewardEvent[] = [];
     const reminded: SessionRef[] = [];
-    for (const item of listItems(this.state)) {
+    for (const item of listItems(state)) {
       for (const link of item.threads) {
         if (link.relation !== "watched" || !link.waitingSince || link.remindedAt) continue;
         const waitedMs = now.getTime() - Date.parse(link.waitingSince);
@@ -419,16 +519,7 @@ export class StewardOwner {
         reminded.push(link);
       }
     }
-    if (reminded.length > 0) {
-      const at = now.toISOString();
-      await this.mutate((state) =>
-        reminded.reduce(
-          (next, ref) => updateThreadLinks(next, ref, (link) => ({ ...link, remindedAt: at })),
-          state,
-        ),
-      );
-    }
-    return events;
+    return { events, reminded };
   }
 
   /** 到巡检间隔或要出摘要时读一次钉钉；只有需要总管看的内容才变成事件。 */
@@ -462,24 +553,36 @@ export class StewardOwner {
         end: now,
         ...(this.state.dingtalk.selfUserId ? { selfUserId: this.state.dingtalk.selfUserId } : {}),
         linkedConversations: linkedDingTalkConversations(this.state),
+        seenMessageIds: new Set(this.state.dingtalk.seenMessageIds ?? []),
       });
+      if (this.stopped) return undefined;
       await saveDingTalkInbox(
         path.join(this.config!.workspacePath, "inbox", "dingtalk"),
         result,
         config.inboxRetentionDays,
         now,
       );
+      const seen = [
+        ...(this.state.dingtalk.seenMessageIds ?? []),
+        ...result.messages.map((message) => message.messageId),
+      ].slice(-MAX_SEEN_MESSAGE_IDS);
       await this.mutate((state) => ({
         ...state,
         dingtalk: {
-          cursor: result.end,
+          // 有会话没读成功时游标原地不动，下一轮重读这段窗口，已交出的消息靠 seenMessageIds 去重。
+          ...(result.complete ? { cursor: result.end } : state.dingtalk.cursor ? { cursor: state.dingtalk.cursor } : {}),
+          seenMessageIds: seen,
           lastSweepAt: now.toISOString(),
-          ...(result.selfUserId ? { selfUserId: result.selfUserId } : {}),
+          ...(result.complete ? {} : { lastError: result.errors.join("；") }),
+          ...((result.selfUserId ?? state.dingtalk.selfUserId)
+            ? { selfUserId: result.selfUserId ?? state.dingtalk.selfUserId }
+            : {}),
         },
       }));
       await this.ledger.appendEvent("dingtalk_sweep", {
         start: result.start,
         end: result.end,
+        complete: result.complete,
         messages: result.messages.length,
         otherGroups: result.otherGroups.length,
         errors: result.errors,
@@ -497,8 +600,8 @@ export class StewardOwner {
       await this.mutate((state) => ({
         ...state,
         dingtalk: { ...state.dingtalk, lastSweepAt: now.toISOString(), lastError: message },
-      }));
-      await this.ledger.appendEvent("dingtalk_sweep_failed", { error: message });
+      })).catch(() => undefined);
+      await this.ledger.appendEvent("dingtalk_sweep_failed", { error: message }).catch(() => undefined);
       return { kind: "notice", text: `## 钉钉巡检\n- ⚠️ 本轮失败：${message}` };
     } finally {
       this.sweeping = false;
@@ -512,12 +615,31 @@ export class StewardOwner {
 
   /* ── 事件投递 ─────────────────────────────────────────── */
 
+  /** 测试和诊断用：待投事件（已落盘）。 */
+  get pending(): readonly StewardPendingEvent[] {
+    return this.state.pendingEvents ?? [];
+  }
+
   private enqueue(event: StewardEvent, urgent = false): void {
-    this.pending.push({ event, at: Date.now() });
-    this.scheduleFlush(urgent ? 1_000 : this.config!.eventDebounceSeconds * 1000);
+    this.pushPending(event);
+    this.scheduleFlushFor(urgent ? 1_000 : this.config!.eventDebounceSeconds * 1000);
+  }
+
+  private pushPending(event: StewardEvent): void {
+    this.mutateInBackground((state) => appendPending(state, [event]));
+  }
+
+  /** 防抖，但不把最早那条事件推过最长暂存时间。 */
+  private scheduleFlushFor(delayMs: number): void {
+    const oldest = Math.min(...this.pending.map((entry) => entry.at));
+    const untilDeadline = Number.isFinite(oldest)
+      ? oldest + MAX_EVENT_HOLD_MS - Date.now()
+      : delayMs;
+    this.scheduleFlush(Math.max(0, Math.min(delayMs, untilDeadline)));
   }
 
   private scheduleFlush(delayMs: number): void {
+    if (this.stopped) return;
     if (this.flushTimer) clearTimeout(this.flushTimer);
     this.flushTimer = setTimeout(() => {
       this.flushTimer = undefined;
@@ -526,65 +648,98 @@ export class StewardOwner {
   }
 
   private async flush(): Promise<void> {
+    if (this.stopped || this.flushing) return;
     const steward = this.liveStewardSession();
-    if (!steward || this.pending.length === 0) return;
-    const oldest = Math.min(...this.pending.map((entry) => entry.at));
+    const batch = this.pending;
+    if (!steward || batch.length === 0) return;
+    const oldest = Math.min(...batch.map((entry) => entry.at));
     // 总管正在跑时先攒着，它这一轮结束（runCompleted）后一起送；攒太久就直接排队。
-    if (this.host.sessionFromState(steward)?.status === "running" && Date.now() - oldest < MAX_EVENT_HOLD_MS) {
-      this.scheduleFlush(60_000);
+    if (
+      this.host.sessionFromState(steward)?.status === "running" &&
+      Date.now() - oldest < MAX_EVENT_HOLD_MS
+    ) {
+      this.scheduleFlush(Math.min(60_000, oldest + MAX_EVENT_HOLD_MS - Date.now()));
       return;
     }
-    const batch = this.pending;
-    this.pending = [];
     const text = formatStewardEvents(
-      batch.map((entry) => entry.event),
+      batch.map((entry) => entry.event as StewardEvent),
       this.now(),
     );
-    const kinds = batch.map((entry) => entry.event.kind);
-    await this.ledger.appendEvent("events_delivering", { kinds, attempt: this.deliveryFailures + 1 });
-    this.lastDeliveredAt = Date.now();
-    // 投递持续到总管这一轮结束，不阻塞定时检查。
-    void this.host
-      .deliverBackgroundInstruction(steward, text)
-      .then(() => {
+    const ids = new Set(batch.map((entry) => entry.id));
+    const kinds = batch.map((entry) => (entry.event as StewardEvent).kind);
+    this.flushing = true;
+    try {
+      await this.sendToSteward(steward, text);
+      this.deliveryFailures = 0;
+      this.lastDeliveredAt = Date.now();
+      await this.mutate((state) => ({
+        ...state,
+        pendingEvents: (state.pendingEvents ?? []).filter((entry) => !ids.has(entry.id)),
+      })).catch((error: unknown) => console.error("[steward] 出队落盘失败", error));
+      void this.ledger.appendEvent("events_delivered", { kinds }).catch(() => undefined);
+    } catch (error) {
+      // 没送出去：事件留在队列里退避重试，超过次数才放弃，避免一次网络错误丢摘要和提醒。
+      this.deliveryFailures += 1;
+      const message = error instanceof Error ? error.message : String(error);
+      void this.ledger
+        .appendEvent("events_delivery_failed", { kinds, attempt: this.deliveryFailures, error: message })
+        .catch(() => undefined);
+      if (this.deliveryFailures > MAX_DELIVERY_RETRIES) {
+        console.error("[steward] 事件多次投递失败，已放弃", error);
         this.deliveryFailures = 0;
-      })
-      .catch((error: unknown) => {
-        // 失败的那条消息已从对话里撤掉，把事件放回队列退避重试，避免摘要和提醒因一次网络错误丢失。
-        this.deliveryFailures += 1;
-        const message = error instanceof Error ? error.message : String(error);
-        void this.ledger.appendEvent("events_delivery_failed", {
-          kinds,
-          attempt: this.deliveryFailures,
-          error: message,
-        });
-        if (this.deliveryFailures > MAX_DELIVERY_RETRIES) {
-          console.error("[steward] 事件多次投递失败，已放弃", error);
-          this.deliveryFailures = 0;
-          return;
-        }
-        this.pending = [...batch, ...this.pending];
+        this.mutateInBackground((state) => ({
+          ...state,
+          pendingEvents: (state.pendingEvents ?? []).filter((entry) => !ids.has(entry.id)),
+        }));
+      } else {
         this.scheduleFlush(RETRY_BASE_MS * 2 ** (this.deliveryFailures - 1));
-      });
+      }
+    } finally {
+      this.flushing = false;
+    }
   }
 
   /* ── 状态 ─────────────────────────────────────────────── */
 
+  /**
+   * 内存先改、再按顺序落盘；落盘失败时把这次改动从内存里撤回并抛出，
+   * 调用方据此不向模型确认“已记下”。
+   */
   private async mutate(update: (state: StewardState) => StewardState): Promise<void> {
-    const next = update(this.state);
-    if (next === this.state) return;
+    const previous = this.state;
+    const next = update(previous);
+    if (next === previous) return;
     this.state = next;
-    const snapshot = next;
-    this.saveTail = this.saveTail
-      .then(() => this.ledger.save(snapshot))
-      .catch((error: unknown) => console.error("[steward] 账本保存失败", error));
-    await this.saveTail;
+    const saved = this.saveTail.then(() => this.ledger.save(next));
+    this.saveTail = saved.catch(() => undefined);
+    try {
+      await saved;
+    } catch (error) {
+      if (this.state === next) this.state = previous;
+      throw error;
+    }
+  }
+
+  private mutateInBackground(update: (state: StewardState) => StewardState): void {
+    this.mutate(update).catch((error: unknown) => console.error("[steward] 账本保存失败", error));
   }
 
   /** 测试用。 */
   snapshotState(): StewardState {
     return this.state;
   }
+}
+
+function appendPending(state: StewardState, events: readonly StewardEvent[]): StewardState {
+  if (events.length === 0) return state;
+  const at = Date.now();
+  return {
+    ...state,
+    pendingEvents: [
+      ...(state.pendingEvents ?? []),
+      ...events.map((event) => ({ id: randomUUID(), at, event })),
+    ],
+  };
 }
 
 function realPath(value: string): string {
@@ -603,7 +758,10 @@ function formatItemLine(item: StewardItem, title: (ref: SessionRef) => string): 
   if (item.threads.length > 0) {
     parts.push(
       `会话：${item.threads
-        .map((link) => `${link.relation === "owned" ? "任务" : "盯"}「${title(link)}」(threadId=${link.workspaceId}:${link.sessionId})`)
+        .map(
+          (link) =>
+            `${link.relation === "owned" ? "任务" : "盯"}「${title(link)}」(threadId=${link.workspaceId}:${link.sessionId})`,
+        )
         .join("，")}`,
     );
   }

@@ -29,7 +29,7 @@ export class NotificationManager {
     private readonly getWindow: () => BrowserWindow | null,
     private readonly notificationPermissionService: NotificationPermissionService,
     private readonly selectSessionInWindow?: (sessionRef: SessionRef) => Promise<void>,
-    /** 总管线程的回合大多是后台记账，只靠它自己调用 notify_user 提醒，不发"已完成"通知。 */
+    /** 总管线程的回合大多是后台记账，只靠它自己调用 notify_user 提醒，不发完成或失败通知。 */
     private readonly suppressRunCompletion?: (sessionRef: SessionRef) => boolean,
   ) {}
 
@@ -212,7 +212,10 @@ export class NotificationManager {
     if (event.type === "runCompleted" && preferences && !preferences.backgroundCompletion) {
       return false;
     }
-    if (event.type === "runCompleted" && this.suppressRunCompletion?.(event.sessionRef)) {
+    if (
+      (event.type === "runCompleted" || event.type === "runFailed") &&
+      this.suppressRunCompletion?.(event.sessionRef)
+    ) {
       return false;
     }
     if (event.type === "runFailed" && preferences && !preferences.backgroundFailure) {

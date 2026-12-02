@@ -230,6 +230,10 @@ function createStoreBackedStewardRuntimeBridge(): StewardRuntimeBridge {
     listItems: (input) => store.steward.listItemsToolResult(input),
     upsertItem: (input) => store.steward.upsertItemToolResult(input),
     stopThread: (_ctx, threadId) => store.steward.stopThreadToolResult(threadId),
+    registerHiddenSender: (ctx, send) =>
+      store.steward.registerHiddenSender(ctx.sessionManager.getSessionId(), send),
+    unregisterHiddenSender: (ctx, send) =>
+      store.steward.unregisterHiddenSender(ctx.sessionManager.getSessionId(), send),
     notifyUser: async (ctx, message) => {
       const sessionRef = sessionRefFromExtensionContext(ctx);
       store.steward.recordNotify(message);
@@ -1210,6 +1214,9 @@ app
       (sessionRef) => store.steward.isStewardSession(sessionRef),
     );
     stopNotifications = notificationManager.start();
+    store.steward.setNotifier((sessionRef, title, body) => {
+      void notificationManager?.notifyFromSteward(sessionRef, title, body);
+    });
     // 测试模式默认不启动总管；PI_APP_STEWARD=1 时在隔离副本里启用，用于真机验证。
     if (!appTestMode || process.env.PI_APP_STEWARD === "1") {
       void store.steward.start().catch((error: unknown) => {

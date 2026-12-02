@@ -49,11 +49,21 @@ export interface StewardItem {
 }
 
 export interface StewardDingTalkState {
-  /** 上次巡检覆盖到的时间（不含），下次从这里接着读。 */
+  /** 上次完整巡检覆盖到的时间（不含），下次从这里接着读；有会话读失败时不前进。 */
   readonly cursor?: string;
+  /** 最近已交给总管的消息 id，游标没前进时重读同一窗口，靠它去重。 */
+  readonly seenMessageIds?: readonly string[];
   readonly selfUserId?: string;
   readonly lastSweepAt?: string;
   readonly lastError?: string;
+}
+
+/** 已生成、还没确认送到总管的事件；落盘是为了重启后不丢提醒。 */
+export interface StewardPendingEvent {
+  readonly id: string;
+  /** 入队时间（epoch 毫秒），用来算最长暂存时间。 */
+  readonly at: number;
+  readonly event: unknown;
 }
 
 export interface StewardState {
@@ -64,6 +74,7 @@ export interface StewardState {
   readonly dingtalk: StewardDingTalkState;
   /** 每个摘要时段最后一次触发的本地日期，防止同一天重复触发。 */
   readonly digests: Readonly<Record<string, string>>;
+  readonly pendingEvents?: readonly StewardPendingEvent[];
 }
 
 export const EMPTY_STEWARD_STATE: StewardState = {
@@ -223,10 +234,13 @@ export function listItems(
   });
 }
 
+// 工具约定是带时区的 ISO 8601；Date.parse 会接受 "12/02/2026" 这类按本机时区猜的写法，先挡掉。
+const ZONED_ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/;
+
 function nullable(value: string | null | undefined, fallback: string | undefined) {
   if (value === null) return undefined;
   if (value === undefined) return fallback;
-  const parsed = Date.parse(value);
+  const parsed = ZONED_ISO.test(value.trim()) ? Date.parse(value) : Number.NaN;
   if (!Number.isFinite(parsed)) {
     throw new Error(`时间格式无效：${value}（用 ISO 8601，例如 2026-12-02T15:00:00+08:00）`);
   }
@@ -282,6 +296,10 @@ export class StewardLedgerFile {
 
   async load(): Promise<StewardState> {
     const existing = await readJsonWithBackup(this.statePath);
+    // 没有文件是首次启动；文件坏了又没有可用备份，必须报错让总管停用，不能当成空账本。
+    if (existing.corrupted && !existing.recovered) {
+      throw new Error(`Steward ledger at ${this.statePath} is corrupted; original data was retained.`);
+    }
     if (existing.value === undefined) return EMPTY_STEWARD_STATE;
     return decodeStewardState(existing.value);
   }
