@@ -636,7 +636,7 @@ test("effects done before a stop are persisted, listed on resend, and duplicates
   let duplicateItem: any;
   host.sendHiddenMessage = async (_: unknown, text: string) => {
     resent = text;
-    duplicateItem = await reopened.upsertItemToolResult({ title: "跟进退款" });
+    duplicateItem = reopened.checkToolCall("steward_item", { title: "跟进退款" });
     if (!reopened.isDuplicateEffect("notify_user", "退款要处理")) notified += 1;
     reopened.ackBatchToolResult(/#([\w-]+)/.exec(text)![1]!);
     return "completed";
@@ -645,7 +645,7 @@ test("effects done before a stop are persisted, listed on resend, and duplicates
   expect(resent).toContain("第 2 次重发");
   expect(resent).toContain("已发通知：退款要处理");
   expect(resent).toContain("W-0001");
-  expect(duplicateItem.details).toMatchObject({ duplicate: true });
+  expect(duplicateItem.block).toBe(true);
   expect(reopened.snapshotState().items).toHaveLength(1);
   expect(notified).toBe(1);
   expect(reopened.pending).toEqual([]);
@@ -718,22 +718,85 @@ test("an identical action twice in one delivery is blocked right away, before th
   t.owner.stop();
 });
 
-test("same-title dedupe returns the item this delivery created, never an older unrelated one", async () => {
+test("same title from different sources creates separate items; only an identical call is blocked", async () => {
   const t = await setup();
-  await t.owner.upsertItemToolResult({ title: "跟进" }); // 很早以前的同名事项 W-0001
   await t.raw.enqueue({ kind: "notice", text: "x" });
-  let again: any;
-  let created: any;
+  const verdicts: any[] = [];
   await duringDelivery(t, async (batchId) => {
-    created = await t.owner.upsertItemToolResult({ title: "跟进" });
-    t.owner.recordToolEffect("steward_item", { title: "跟进" }, "已新建", false, created.details);
-    again = await t.owner.upsertItemToolResult({ title: "跟进" });
+    const a = { title: "跟进", note: "来源甲" };
+    const b = { title: "跟进", note: "来源乙" };
+    verdicts.push(t.owner.checkToolCall("steward_item", a));
+    const created: any = await t.owner.upsertItemToolResult(a);
+    t.owner.recordToolEffect("steward_item", a, "已新建", false, created.details);
+    verdicts.push(t.owner.checkToolCall("steward_item", b));
+    await t.owner.upsertItemToolResult(b);
+    verdicts.push(t.owner.checkToolCall("steward_item", a));
     t.owner.ackBatchToolResult(batchId);
     return "completed";
   });
-  expect(created.details.item.id).toBe("W-0002");
-  expect(again.details).toMatchObject({ duplicate: true });
-  expect(again.details.item.id).toBe("W-0002");
+  expect(verdicts.map((v) => v.block)).toEqual([false, false, true]);
+  expect(t.owner.snapshotState().items.map((item: any) => item.note)).toEqual(["来源甲", "来源乙"]);
+  t.owner.stop();
+});
+
+test("two identical calls issued in parallel: the second is blocked before either finishes", async () => {
+  const t = await setup();
+  await t.raw.enqueue({ kind: "notice", text: "x" });
+  const verdicts: any[] = [];
+  await duringDelivery(t, async (batchId) => {
+    // Pi 并行执行工具：两次 check 都在任何结果出来之前。
+    verdicts.push(t.owner.checkToolCall("create_child_thread", { prompt: "查退款" }));
+    verdicts.push(t.owner.checkToolCall("create_child_thread", { prompt: "查退款" }));
+    t.owner.recordToolEffect("create_child_thread", { prompt: "查退款" }, "Created", false);
+    // 失败的调用放开占位，可以重试。
+    verdicts.push(t.owner.checkToolCall("send_message_to_thread", { thread_id: "a", message: "m" }));
+    t.owner.recordToolEffect("send_message_to_thread", { thread_id: "a", message: "m" }, "boom", true);
+    verdicts.push(t.owner.checkToolCall("send_message_to_thread", { thread_id: "a", message: "m" }));
+    t.owner.ackBatchToolResult(batchId);
+    return "completed";
+  });
+  expect(verdicts.map((v) => v.block)).toEqual([false, true, false, false]);
+  t.owner.stop();
+});
+
+test("nested payload differences are not mistaken for the same MCP action", async () => {
+  const t = await setup();
+  await t.raw.enqueue({ kind: "notice", text: "x" });
+  const verdicts: any[] = [];
+  await duringDelivery(t, async (batchId) => {
+    const one = { command: "chat +dm", args: { user: "u1", text: "a" } };
+    const two = { command: "chat +dm", args: { user: "u2", text: "a" } };
+    verdicts.push(t.owner.checkToolCall("mcp__dingtalk__dingtalk_write_execute", one));
+    t.owner.recordToolEffect("mcp__dingtalk__dingtalk_write_execute", one, "ok", false);
+    verdicts.push(t.owner.checkToolCall("mcp__dingtalk__dingtalk_write_execute", two));
+    t.owner.ackBatchToolResult(batchId);
+    return "completed";
+  });
+  expect(verdicts.map((v) => v.block)).toEqual([false, false]);
+  t.owner.stop();
+});
+
+test("repeated dequeue save failures back off longer each time", async () => {
+  const t = await setup();
+  const scheduled: number[] = [];
+  t.raw.scheduleFlush = (ms: number) => scheduled.push(ms);
+  await t.raw.enqueue({ kind: "notice", text: "x" });
+  t.raw.host.sendHiddenMessage = acking(t.owner);
+  const save = t.raw.ledger.save.bind(t.raw.ledger);
+  let calls = 0;
+  // 记第几次的那次写盘放行，出队的那次失败。
+  t.raw.ledger.save = async (state: any) => {
+    calls += 1;
+    if (calls % 2 === 0) throw new Error("disk full");
+    return save(state);
+  };
+  for (let i = 0; i < 3; i++) {
+    t.raw.retryNotBefore = 0;
+    await t.raw.flush();
+  }
+  t.raw.ledger.save = save;
+  expect(scheduled.slice(-3)).toEqual([60_000, 120_000, 240_000]);
+  expect(t.owner.pending).toHaveLength(1);
   t.owner.stop();
 });
 
@@ -798,6 +861,9 @@ test("the extension's tool_call hook blocks in the steward thread only and forwa
   } as any)(pi);
   const call = { toolName: "create_child_thread", input: { prompt: "p" } };
   expect(handlers.get("tool_call")!(call, {})).toEqual({ block: true, reason: "dup" });
+  const marked = { toolName: "send_message_to_thread", input: { thread_id: "t", message: "[确认新操作] 另一件事" } };
+  expect(handlers.get("tool_call")!(marked, {})).toBeUndefined();
+  expect(marked.input.message).toBe("另一件事");
   handlers.get("tool_result")!(
     { toolName: "steward_item", input: {}, content: [{ type: "text", text: "x" }], isError: false, details: { error: true } },
     {},

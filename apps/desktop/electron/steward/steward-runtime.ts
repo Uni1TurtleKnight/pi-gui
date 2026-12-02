@@ -18,6 +18,8 @@ export const stewardItemToolName = "steward_item";
 export const stopThreadToolName = "stop_thread";
 export const notifyUserToolName = "notify_user";
 export const stewardAckToolName = "steward_ack";
+/** 重发时声明“这是另一件不同的事”的标记；只给闸看，执行前从参数里去掉。 */
+export const CONFIRM_NEW_ACTION = "[确认新操作]";
 
 export const stewardToolNames: readonly string[] = [
   stewardItemsToolName,
@@ -248,8 +250,16 @@ export function createStewardRuntimeExtension(bridge: StewardRuntimeBridge): Ext
     pi.on("tool_call", (event, ctx) => {
       if (!bridge.isStewardSession(ctx)) return undefined;
       const toolName = (event as { toolName?: string }).toolName ?? "";
-      const verdict = bridge.checkToolCall(toolName, event.input as Record<string, unknown>);
-      return verdict.block ? { block: true, reason: verdict.reason ?? "重复操作已拦下。" } : undefined;
+      const input = event.input as Record<string, unknown>;
+      const verdict = bridge.checkToolCall(toolName, input);
+      if (verdict.block) return { block: true, reason: verdict.reason ?? "重复操作已拦下。" };
+      // [确认新操作] 只是给闸看的声明，执行前从参数里去掉，不会带进子任务或消息。
+      for (const [key, value] of Object.entries(input)) {
+        if (typeof value === "string" && value.includes(CONFIRM_NEW_ACTION)) {
+          input[key] = value.split(CONFIRM_NEW_ACTION).join("").trim();
+        }
+      }
+      return undefined;
     });
 
     // 总管线程由主进程在创建后才登记，session_start 时可能还认不出来，所以每轮开始前再对一次。

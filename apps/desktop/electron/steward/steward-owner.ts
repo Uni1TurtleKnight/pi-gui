@@ -50,7 +50,7 @@ import {
   type StewardThreadLink,
 } from "./steward-ledger";
 import { formatStewardEvents, type StewardEvent } from "./steward-prompt";
-import type { StewardItemToolInput } from "./steward-runtime";
+import { CONFIRM_NEW_ACTION, type StewardItemToolInput } from "./steward-runtime";
 
 export const STEWARD_SESSION_TITLE = "总管";
 const TICK_MS = 60_000;
@@ -146,6 +146,8 @@ export class StewardOwner {
   /** 正在投递的这批是第几次送、已经做过哪些动作（内存里同步更新，落盘异步，连续两次调用之间也拦得住）。 */
   private currentAttempt = 0;
   private currentEffects: StewardDeliveryEffect[] = [];
+  /** 已放行、还没出结果的动作（tool:key）：执行前先占位，并行或紧接着的同一动作会被拦下。 */
+  private claimedEffects = new Set<string>();
   /** flush 进行中又有人要求投递：结束后补一次，不让新事件的调度被吞掉。 */
   private flushRequested = false;
   /** 正在投递的事件 id；队列溢出时不丢它们，也不算进丢弃数。 */
@@ -314,27 +316,6 @@ export class StewardOwner {
 
   async upsertItemToolResult(input: StewardItemToolInput): Promise<AgentToolResult<unknown>> {
     await this.load();
-    // 同一批事件里再新建同标题的事项，直接返回这一批之前建的那条（按记下的编号，不按标题全账本找）。
-    const createdBefore =
-      !input.id && input.title && this.currentDeliveryId
-        ? this.currentEffects.find(
-            (effect) => effect.tool === "steward_item" && effect.key === input.title!.trim() && effect.itemId,
-          )
-        : undefined;
-    if (createdBefore) {
-      const existing = this.state.items.find((item) => item.id === createdBefore.itemId);
-      if (existing) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: `这批事件之前已经建过：${formatItemLine(existing, (ref) => this.threadTitle(ref))}。要改它请带上 id。`,
-            },
-          ],
-          details: { item: existing, created: false, duplicate: true },
-        };
-      }
-    }
     try {
       if (this.disabledReason) throw new Error(`总管已停用：${this.disabledReason}`);
       const threads = [
@@ -434,9 +415,11 @@ export class StewardOwner {
     details?: unknown,
   ): void {
     const deliveryId = this.currentDeliveryId;
-    // 工具自己报告的业务失败（details.error）也不算做过。
+    if (!deliveryId || !isEffectTool(toolName)) return;
+    // 结果出来了，不管成败都放开占位；失败的（包括工具自己报告的 details.error）不算做过。
+    this.claimedEffects.delete(`${toolName}\u0000${effectKey(toolName, input)}`);
     const failed = isError || Boolean((details as { error?: unknown } | undefined)?.error);
-    if (!deliveryId || failed || !isEffectTool(toolName)) return;
+    if (failed) return;
     const effect = describeEffect(toolName, input, resultText, details, this.now().toISOString());
     this.currentEffects.push(effect);
     this.mutateInBackground((state) => addDeliveryEffect(state, deliveryId, effect));
@@ -448,8 +431,14 @@ export class StewardOwner {
    * 只要这批之前做过同类动作，就要求在内容里写明 [确认新操作] 才放行。
    */
   checkToolCall(toolName: string, input: Record<string, unknown>): { block: boolean; reason?: string } {
-    if (!this.currentDeliveryId || !isEffectTool(toolName) || toolName === "steward_item") return { block: false };
+    if (!this.currentDeliveryId || !isEffectTool(toolName)) return { block: false };
+    // 改已有事项（带 id）本身可重复，不拦。
+    if (toolName === "steward_item" && input.id) return { block: false };
     const key = effectKey(toolName, input);
+    const claim = `${toolName}\u0000${key}`;
+    if (this.claimedEffects.has(claim)) {
+      return { block: true, reason: "完全相同的操作正在执行，不要重复调用；等它的结果，接着处理别的。" };
+    }
     const same = this.currentEffects.find((effect) => effect.tool === toolName && effect.key === key);
     if (same) {
       return {
@@ -469,6 +458,7 @@ export class StewardOwner {
         ].join("\n"),
       };
     }
+    this.claimedEffects.add(claim);
     return { block: false };
   }
 
@@ -885,6 +875,7 @@ export class StewardOwner {
         this.currentDeliveryId = undefined;
         this.currentAttempt = 0;
         this.currentEffects = [];
+        this.claimedEffects = new Set();
       }
 
       // 只有总管调用了 steward_ack 才算处理完，和这一轮怎么结束无关（截断后恢复、扩展让它继续跑都不影响）。
@@ -894,9 +885,6 @@ export class StewardOwner {
         failure = "这一轮结束了但没有调用 steward_ack";
       }
       if (this.batchAcked) {
-        this.deliveryFailures = 0;
-        this.notifiedGiveUp = false;
-        this.retryNotBefore = 0;
         try {
           await this.mutate((state) => {
             const { [firstId]: _done, ...deliveries } = state.deliveries ?? {};
@@ -907,6 +895,10 @@ export class StewardOwner {
               deliveries,
             };
           });
+          // 出队真正写进磁盘后才清零失败计数，持续写盘失败时退避会正常拉长。
+          this.deliveryFailures = 0;
+          this.notifiedGiveUp = false;
+          this.retryNotBefore = 0;
           void this.ledger.appendEvent("events_delivered", { kinds, acked: this.batchAcked }).catch(() => undefined);
           // 这一批之外还有（分批剩下的，或送的过程中新来的），紧接着送。
           if (this.pending.length > 0) next = { delayMs: 1_000 };
@@ -1174,16 +1166,17 @@ function isEffectTool(toolName: string): boolean {
   return EFFECT_TOOLS.has(toolName) || (toolName.startsWith("mcp__") && /write|send|create|delete/i.test(toolName));
 }
 
-const CONFIRM_NEW_ACTION = "[确认新操作]";
 
 /** 判断“完全相同的动作”用的键：只看决定这次动作做什么的那几个参数。 */
 function effectKey(toolName: string, input: Record<string, unknown>): string {
-  const text = (value: unknown) => (typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "");
+  const text = (value: unknown) =>
+    typeof value === "string" ? stripConfirmMarker(value).replace(/\s+/g, " ").trim() : "";
   switch (toolName) {
     case "notify_user":
       return text(input.message);
     case "steward_item":
-      return input.id ? `id:${text(input.id)}` : text(input.title);
+      // 新建事项只有标题、备注、来源等全部一样才算同一个动作；只是同标题的不同事项照常新建。
+      return input.id ? `id:${text(input.id)}` : stableJson(input);
     case "create_child_thread":
       return text(input.prompt);
     case "send_message_to_thread":
@@ -1193,8 +1186,26 @@ function effectKey(toolName: string, input: Record<string, unknown>): string {
     case "archive_child_threads":
       return Array.isArray(input.thread_ids) ? [...input.thread_ids].map(String).sort().join(",") : "";
     default:
-      return JSON.stringify(input, Object.keys(input).sort());
+      return stableJson(input);
   }
+}
+
+/** 按键排序、递归的 JSON，嵌套字段也参与比较；字符串里的 [确认新操作] 标记不算内容。 */
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${stableJson(record[key])}`)
+      .join(",")}}`;
+  }
+  if (typeof value === "string") return JSON.stringify(stripConfirmMarker(value).replace(/\s+/g, " ").trim());
+  return JSON.stringify(value ?? null);
+}
+
+export function stripConfirmMarker(value: string): string {
+  return value.split(CONFIRM_NEW_ACTION).join("").trim();
 }
 
 function describeEffect(
